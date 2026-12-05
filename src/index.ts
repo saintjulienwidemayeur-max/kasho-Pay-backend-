@@ -149,6 +149,7 @@ const endpointLimits: Record<string, { windowMs: number; max: number }> = {
   startDeposit: { windowMs: MIN, max: 10 },
   createCardFn: { windowMs: MIN, max: 5 },
   cardProfileFn: { windowMs: MIN, max: 30 },
+  uploadCardIdFn: { windowMs: HOUR, max: 6 },
   retryCardProfileFn: { windowMs: HOUR, max: 10 },
   fundCardFn: { windowMs: MIN, max: 10 },
   withdrawCardFn: { windowMs: MIN, max: 10 },
@@ -250,6 +251,29 @@ async function stepUp(req: AuthedRequest, res: Response, next: NextFunction) {
 // ---------------------------------------------------------------- API
 // Order matters: cheap checks first (content type, body size), then auth, then per-user limits.
 app.use("/api", noStore);
+
+// The customer's ID photos (card holder fix) are the only call with a big body (two photos of 4 MB at most, as text): it is signed in
+// FIRST, so nobody who is not signed in can make the server read 12 MB.
+const rpcLimit = (req: AuthedRequest, res: Response, next: NextFunction) => {
+  const lim = endpointLimiters.get(String(req.params["name"] ?? req.path.split("/").pop()));
+  return lim ? lim(req, res, next) : next();
+};
+app.post("/api/uploadCardIdFn", (req: Request, res: Response, next: NextFunction) => {
+  if (!isJsonRequest(req.header("content-type"))) return res.status(415).json({ error: { message: "Content-Type must be application/json." } });
+  return next();
+}, requireAuth, express.json({ limit: "12mb", strict: true }), generalUserLimit,
+(req: AuthedRequest, res: Response, next: NextFunction) => { req.params["name"] = "uploadCardIdFn"; return rpcLimit(req, res, next); },
+stepUp, async (req: AuthedRequest, res: Response) => {
+  const h = getHandler(handlers, "uploadCardIdFn");
+  if (!h) return res.status(404).json({ error: { message: "Unknown endpoint." } });
+  const parsed = h.schema.safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: { message: "Invalid request. Check the photos you chose." } });
+  try {
+    return res.json({ data: await h.run(parsed.data, req.ctx!) });
+  } catch (e) {
+    return res.status(400).json({ error: { message: L.toUserError(e).message } });
+  }
+});
 app.post("/api/:name", (req: Request, res: Response, next: NextFunction) => {
   if (!isJsonRequest(req.header("content-type"))) return res.status(415).json({ error: { message: "Content-Type must be application/json." } });
   const refused = adminSiteGuard(req.params["name"], req.header("origin"));

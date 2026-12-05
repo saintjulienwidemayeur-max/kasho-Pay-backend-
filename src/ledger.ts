@@ -964,6 +964,25 @@ async function updateProfile(userId: string, patch: Record<string, unknown>) {
 }
 
 /**
+ * Keeps the ID photos the customer sent for the card holder (private bucket) and makes them the document used for Freda:
+ * the profile points at them instead of the Didit copies. `back` is null for a passport (kyc_doc_back_path "" = checked, none).
+ */
+export async function saveCardIdDocument(userId: string, a: { docType: "NIN" | "PASSPORT" | "DRIVERS_LICENSE" | "VOTERS_CARD"; front: { buffer: Buffer; mime: string; ext: string }; back: { buffer: Buffer; mime: string; ext: string } | null }): Promise<void> {
+  await db.storage.createBucket(KYC_BUCKET, { public: false }).catch(() => {}); // already exists is fine
+  const stamp = Date.now();
+  const put = async (side: "front" | "back", f: { buffer: Buffer; mime: string; ext: string }) => {
+    const path = `${userId}/card-id-${side}-${stamp}.${f.ext}`;
+    const { error } = await db.storage.from(KYC_BUCKET).upload(path, f.buffer, { contentType: f.mime, upsert: true });
+    if (error) throw new AppError("We could not save your photo. Please try again.");
+    return path;
+  };
+  const front = await put("front", a.front);
+  const back = a.back ? await put("back", a.back) : "";
+  // mapDocType reads "passport" / "driv..." / "vot..." and takes anything else as a national ID card
+  await updateProfile(userId, { kyc_doc_type: a.docType.toLowerCase(), kyc_doc_path: front, kyc_doc_back_path: back });
+}
+
+/**
  * Builds the `identity` object Freda requires on POST /v1/cards/holders from the user's Didit KYC.
  * Users verified before this feature are refreshed from their Didit decision (front image, and the back when it was never fetched).
  */

@@ -899,3 +899,41 @@ test("a holder whose ID could not be submitted keeps what Freda said (shown in t
   }));
   assert.match(db3.table("card_holders")[0]!.failure_reason, /message=no change/);
 });
+
+test("the customer sends new photos of the ID: they replace the document used for Freda, and the holder is sent again at once with them", async () => {
+  const { png, jpeg } = await import("./idphoto.test.js");
+  const dataUrl = (b: Buffer, mime: string) => `data:${mime};base64,${b.toString("base64")}`;
+  const front = dataUrl(jpeg(1600, 1000), "image/jpeg"), back = dataUrl(png(1200, 800), "image/png");
+  const run = (d: any) => (handlers as any).uploadCardIdFn.run(d, CTX);
+  const uploads: string[] = [];
+  const keep = L.db.storage;
+  Object.defineProperty(L.db, "storage", { configurable: true, value: { createBucket: async () => ({}), from: () => ({ upload: async (path: string) => { uploads.push(path); return { error: null }; } }) } });
+  try {
+    // a refused holder: the new photos restart its verification
+    const db = world({ card_holders: [holderRow({ verification_status: "failed", failure_reason: "photo cut off", last_attempt_at: iso(3_600_000), program_enrolled_at: iso(7_200_000) })] });
+    const sent: any[] = [];
+    await inWorld(db, () => withDeps({}, async () => {
+      freda.restartHolderVerification = (async (b: any) => { sent.push(b); return { restarted: true }; }) as any;
+      freda.createHolder = (async () => { throw new Error("no new holder: the verification is restarted"); }) as any;
+      // the passport needs no back; any other document does
+      await assert.rejects(() => run({ docType: "NIN", front }), /back of the document/);
+      await assert.rejects(() => run({ docType: "NIN", front: "data:image/png;base64,AAAA", back }), /front photo/);
+      const info = await run({ docType: "NIN", front, back });
+      assert.equal(info.state, "pending");
+    }));
+    assert.equal(uploads.length, 2, "front and back are kept (private bucket)");
+    assert.ok(uploads.every((p) => p.startsWith(`${USER}/card-id-`)));
+    assert.equal(sent.length, 1);
+    const prof = db.table("profiles")[0]!;
+    assert.deepEqual([prof.kyc_doc_type, prof.kyc_doc_path.includes("card-id-front"), prof.kyc_doc_back_path.includes("card-id-back")], ["nin", true, true]);
+    assert.equal(db.table("card_holders")[0]!.verification_status, "docs_sent");
+
+    // a passport: one photo, no back (kyc_doc_back_path "" = checked, none)
+    const db2 = world({ card_holders: [holderRow({ verification_status: "failed", last_attempt_at: iso(3_600_000), program_enrolled_at: iso(7_200_000) })] });
+    await inWorld(db2, () => withDeps({ identity: undefined }, async () => {
+      freda.restartHolderVerification = (async () => ({ restarted: true })) as any;
+      await run({ docType: "PASSPORT", front });
+    }));
+    assert.deepEqual([db2.table("profiles")[0]!.kyc_doc_type, db2.table("profiles")[0]!.kyc_doc_back_path], ["passport", ""]);
+  } finally { Object.defineProperty(L.db, "storage", { configurable: true, value: keep }); }
+});
