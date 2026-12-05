@@ -937,3 +937,23 @@ test("the customer sends new photos of the ID: they replace the document used fo
     assert.deepEqual([db2.table("profiles")[0]!.kyc_doc_type, db2.table("profiles")[0]!.kyc_doc_back_path], ["passport", ""]);
   } finally { Object.defineProperty(L.db, "storage", { configurable: true, value: keep }); }
 });
+
+test("a customer whose holder the program already accepted is never asked to complete the profile: the card can be created", async () => {
+  const db = world({ card_holders: [holderRow({ verification_status: "verified" })] });
+  db.table("profiles")[0]!.address_postal_code = ""; // an old account: no postal code
+  db.table("profiles")[0]!.phone_number = null;
+  let created = 0;
+  await inWorld(db, async () => {
+    const info = await H.holderInfo(USER, { refresh: true, force: true });
+    assert.deepEqual([info.state, info.holderId, info.missing], ["ready", "mpc_1", []]);
+    assert.equal((await (handlers as any).cardProfileFn.run({}, CTX)).state, "ready");
+    freda.createCard = (async (b: any) => { created++; return { id: "card_1", reference: b.reference, status: "pending" }; }) as any;
+    assert.ok((await createCard()).cardId, "no 'complete your profile' refusal for an accepted holder");
+    await later();
+  });
+  assert.equal(created, 1);
+  // but a holder that is NOT accepted yet still needs the missing details (Freda requires the phone and the address)
+  const db2 = world({ card_holders: [holderRow({ verification_status: "docs_sent" })] });
+  db2.table("profiles")[0]!.address_postal_code = "";
+  await inWorld(db2, async () => { assert.equal((await H.holderInfo(USER)).state, "needs_profile"); });
+});

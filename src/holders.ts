@@ -448,6 +448,9 @@ export async function holderInfo(userId: string, opts: { refresh?: boolean; forc
   if (p?.kyc_status !== "verified") return { state: "needs_kyc", reason: "Verify your identity before creating a card.", missing: [], holderId: null, canRetry: false };
   if (!fredaConfigured()) return { state: "failed", reason: "The card service is not available right now.", missing: [], holderId: null, canRetry: false };
   let row = await latestRow(userId, fredaMode());
+  // A holder the program already accepted needs nothing more from the customer: an incomplete profile (an old account without a postal
+  // code, say) must never ask them to fill in things again before creating a card.
+  if (row?.freda_holder_id && row.verification_status === "verified") return { state: "ready", reason: null, missing: [], holderId: row.freda_holder_id, canRetry: false };
   const sinceAttempt = row?.last_attempt_at ? Date.now() - Date.parse(row.last_attempt_at) : Infinity;
   const missing = missingProfileFields(p);
   if (missing.length) return { state: "needs_profile", reason: `Please complete your profile: ${missing.join(", ")}.`, missing, holderId: null, canRetry: true };
