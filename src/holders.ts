@@ -19,7 +19,7 @@
 //    existed before its program registration comes from an earlier version whose "restart" went to /v1/cards/holders and did nothing.
 import { createHash } from "node:crypto";
 import * as L from "./ledger.js";
-import { FredaError, freda, fredaConfigured, fredaMode, pickId } from "./freda.js";
+import { FredaError, freda, fredaConfigured, fredaMode, pickArray, pickId } from "./freda.js";
 import { decryptField, encryptField } from "./crypto.js";
 import { supabaseAdmin } from "./supabase.js";
 import { pickVerification } from "./verification.js";
@@ -227,6 +227,7 @@ export async function enrollHolder(userId: string, why: "kyc" | "backfill" | "cu
   const { data: p } = await L.db.from("profiles").select("*").eq("id", userId).single();
   if (p?.kyc_status !== "verified") return none("needs_kyc", "Verify your identity before creating a card.");
   const row = await latestRow(userId, mode);
+  if (row?.freda_holder_id && row.verification_status === "verified") return { state: "ready", reason: null, missing: [], holderId: row.freda_holder_id, canRetry: false };
   const now = new Date().toISOString();
   const missing = missingProfileFields(p);
   if (missing.length) {
@@ -424,13 +425,16 @@ async function recheck(row: any, userId: string): Promise<any> {
   }
   // GET says that the holder failed, and (when Freda gives a program field) whether the new program accepted it. Otherwise only the
   // holder.verified / holder.rejected webhook says it, and nothing else is changed here.
-  const program = row.verification_status === "verified" ? null : readProgramDecision(ho);
+  // Freda's `new_program` is the truth about the program. A holder the program accepted STAYS verified: only an explicit refusal by
+  // the program takes it back (never the holder's own "status", never a message that arrives late or twice).
+  const program = readProgramDecision(ho);
   if (program?.verified) {
-    patch["verification_status"] = "verified";
-    patch["failure_reason"] = null;
-  } else if ((program && !program.verified) || (st.state === "failed" && row.verification_status !== "failed")) {
+    if (row.verification_status !== "verified") { patch["verification_status"] = "verified"; patch["failure_reason"] = null; }
+  } else if (program && !program.verified) {
+    if (row.verification_status !== "failed") { patch["verification_status"] = "failed"; patch["failure_reason"] = rejectedMessage(program.reason); }
+  } else if (st.state === "failed" && row.verification_status !== "failed" && row.verification_status !== "verified") {
     patch["verification_status"] = "failed";
-    patch["failure_reason"] = program && !program.verified ? rejectedMessage(program.reason) : (st.reason ?? HOLDER_FAILED_MESSAGE);
+    patch["failure_reason"] = st.reason ?? HOLDER_FAILED_MESSAGE;
   }
   const { data, error } = await L.db.from("card_holders").update(patch).eq("id", row.id).select("*").single();
   if (error) throw error;
@@ -491,8 +495,47 @@ export async function refreshPendingHolders(limit = 10) {
   const { data, error } = await L.db.from("card_holders").select("*").eq("mode", fredaMode()).in("verification_status", ["pending", "submitted", "docs_sent"])
     .not("freda_holder_id", "is", null).order("checked_at", { ascending: true, nullsFirst: true }).limit(limit);
   if (error) { if (!/verification_status|checked_at/.test(error.message)) console.error("[holder] could not list pending holders:", error.message); return; }
-  for (const row of data ?? []) {
+  // The ones shown as refused too, every 10 minutes: Freda's program field may say they were accepted after all (a refusal, then a new photo).
+  const { data: refused } = await L.db.from("card_holders").select("*").eq("mode", fredaMode()).eq("verification_status", "failed")
+    .not("freda_holder_id", "is", null).lt("checked_at", new Date(Date.now() - 10 * 60_000).toISOString()).order("checked_at", { ascending: true }).limit(5);
+  for (const row of [...(data ?? []), ...(refused ?? [])]) {
     try { await recheck(row, row.user_id); } catch (e) { console.error("[holder] pending holder", row.freda_holder_id, (e as Error).message); }
+  }
+}
+
+const linkTried = new Map<string, number>();
+/**
+ * Every 10 minutes: reads the holders Freda lists, and for each one the program ACCEPTED (its `new_program` field) makes sure the
+ * customer it belongs to is verified here: the row is verified, or, when the customer's row points at another holder of theirs (a
+ * first one, a new one with another e-mail), the row is given this accepted one. Needs no webhook.
+ */
+export async function syncAcceptedHolders(): Promise<void> {
+  if (!fredaConfigured()) return;
+  const all: any[] = [];
+  try {
+    for (let page = 1; page <= 10; page++) {
+      const res: any = await freda.listHolders(page);
+      all.push(...pickArray(res, ["holders", "data", "items", "results"]));
+      if (!res?.pagination?.has_more) break;
+    }
+  } catch (e) { console.error("[holder] could not list the holders at Freda:", (e as Error).message); return; }
+  for (const h of all) {
+    const id = typeof h?.id === "string" ? h.id : "";
+    if (!id || !readProgramDecision(h)?.verified) continue;
+    try {
+      const { data: rows } = await L.db.from("card_holders").select("*").eq("freda_holder_id", id);
+      if (rows?.length) {
+        for (const row of rows) {
+          if (row.verification_status === "verified") continue;
+          await L.db.from("card_holders").update({ verification_status: "verified", failure_reason: null, checked_at: new Date().toISOString() }).eq("id", row.id);
+          console.log("[holder] Freda lists", id, "as accepted by the program:", row.verification_status ?? "-", "-> verified");
+          await announce(String(row.user_id), row.verification_status, "ready");
+        }
+      } else if (Date.now() - (linkTried.get(id) ?? 0) > 3600_000) {
+        linkTried.set(id, Date.now());
+        await linkVerifiedHolder(id);
+      }
+    } catch (e) { console.error("[holder] accepted holder", id, (e as Error).message); }
   }
 }
 
@@ -616,6 +659,16 @@ export async function handleHolderEvent(type: string, d: any) {
     return;
   }
   for (const row of rows) {
+    if (!verified && row.verification_status === "verified") {
+      // A holder the program accepted: a "rejected" message (a late or repeated one, or about an earlier submission) takes it back
+      // only if Freda's own program field says refused now.
+      const g: any = await freda.getHolder(holderId).catch(() => null);
+      const now = readProgramDecision(g?.holder ?? g ?? {});
+      if (!(now && !now.verified)) {
+        console.log("[holder] holder.rejected ignored for", holderId, ": the program accepted it", now ? "(Freda says so)" : "(Freda says nothing newer)");
+        continue;
+      }
+    }
     const next = verified ? "verified" : "failed";
     const { error: upErr } = await L.db.from("card_holders").update({
       verification_status: next, failure_reason: verified ? null : rejectedMessage(reason), checked_at: new Date().toISOString(),

@@ -957,3 +957,57 @@ test("a customer whose holder the program already accepted is never asked to com
   db2.table("profiles")[0]!.address_postal_code = "";
   await inWorld(db2, async () => { assert.equal((await H.holderInfo(USER)).state, "needs_profile"); });
 });
+
+test("a holder the program accepted STAYS verified: a late 'rejected' message or a failed-looking holder status never takes it back; only Freda's program field saying refused does", async () => {
+  // 1) holder.rejected arrives after holder.verified, and Freda says nothing newer: ignored
+  const db = world({ card_holders: [holderRow({ verification_status: "verified" })] });
+  await inWorld(db, async () => {
+    freda.getHolder = (async () => ({ holder: { id: "mpc_1", status: "enrolled", new_program: { status: "accepted" } } })) as any;
+    await H.handleHolderEvent("holder.rejected", { id: "mpc_1", reason: "old photo" });
+    assert.equal(db.table("card_holders")[0]!.verification_status, "verified");
+    // 2) the holder's own status says failed while the program accepted it: still verified after a poll
+    freda.getHolder = (async () => ({ holder: { id: "mpc_1", status: "failed", new_program: { status: "accepted" } } })) as any;
+    await H.refreshPendingHolders();
+    assert.equal(db.table("card_holders")[0]!.verification_status, "verified");
+    // 3) Freda's program field says refused now: then it is taken back, with the reason
+    freda.getHolder = (async () => ({ holder: { id: "mpc_1", status: "enrolled", new_program: { status: "refused", reason: "dataNotReadable" } } })) as any;
+    await H.handleHolderEvent("holder.rejected", { id: "mpc_1", reason: "dataNotReadable" });
+    assert.equal(db.table("card_holders")[0]!.verification_status, "failed");
+  });
+});
+
+test("a holder shown refused here but accepted by the program at Freda becomes verified by itself (polled, no webhook needed)", async () => {
+  const db = world({ card_holders: [holderRow({ verification_status: "failed", failure_reason: "photo cut off", checked_at: iso(3_600_000) })] });
+  await inWorld(db, async () => {
+    freda.getHolder = (async () => ({ holder: { id: "mpc_1", status: "enrolled", new_program: { status: "accepted", reason: null } } })) as any;
+    await H.refreshPendingHolders();
+  });
+  assert.equal(db.table("card_holders")[0]!.verification_status, "verified");
+  assert.deepEqual(notifications(db), ["Card profile verified"]);
+});
+
+test("syncAcceptedHolders: the holders Freda lists as accepted make their customer verified; one the customer's row does not point to is linked by e-mail / name and birth date", async () => {
+  const db = world({ card_holders: [holderRow({ verification_status: "failed", freda_holder_id: "mpc_old", email: "marie@example.com" })] });
+  await inWorld(db, async () => {
+    freda.listHolders = (async () => ({ holders: [
+      { id: "mpc_other", status: "enrolled", new_program: { status: "accepted" }, email: "marie7@example.com", first_name: "Marie", last_name: "Jean", dob: "1990-05-12" },
+      { id: "mpc_nobody", status: "enrolled", new_program: { status: "pending" } },
+      { id: "mpc_x", status: "enrolled", new_program: null },
+    ], pagination: { has_more: false } })) as any;
+    freda.getHolder = (async () => ({ holder: { id: "mpc_other", status: "enrolled", email: "marie7@example.com", first_name: "Marie", last_name: "Jean", dob: "1990-05-12" } })) as any;
+    await H.syncAcceptedHolders();
+  });
+  const row = db.table("card_holders")[0]!;
+  assert.deepEqual([row.freda_holder_id, row.verification_status], ["mpc_other", "verified"], "the accepted holder is now the customer's");
+  assert.deepEqual(notifications(db), ["Card profile verified"]);
+});
+
+test("a verified holder is never sent to Freda again by accident (no 'refused' from a failed submission)", async () => {
+  const db = world({ card_holders: [holderRow({ verification_status: "verified" })] });
+  await inWorld(db, () => withDeps({}, async () => {
+    freda.createHolder = (async () => { throw new Error("must not be called"); }) as any;
+    freda.restartHolderVerification = (async () => { throw new Error("must not be called"); }) as any;
+    assert.equal((await H.enrollHolder(USER, "backfill", { fresh: true })).state, "ready");
+  }));
+  assert.equal(db.table("card_holders")[0]!.verification_status, "verified");
+});

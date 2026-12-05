@@ -349,6 +349,7 @@ async function reconcile() {
     // New card program: holders still being verified by the issuer, then customers not registered yet (everyone verified before it).
     if (tick % 2 === 0) await H.refreshPendingHolders();
     if (tick % 4 === 1) await H.enrollMissingHolders();
+    if (tick % 20 === 3) await H.syncAcceptedHolders(); // every ~10 minutes: the holders Freda lists as accepted by the program
     if (tick % 2 === 0 && diditConfigured()) await L.settlePendingKyc(); // asks Didit about every pending identity verification, about once a minute
     // Card fundings whose Freda answer was unknown (meta.needs_review): replay POST /fund with the same reference
     // (idempotent). Only for rows younger than 24h; older ones stay flagged for manual review and are logged hourly.
