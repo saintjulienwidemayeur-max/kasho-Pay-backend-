@@ -12,6 +12,7 @@ import { FEE_OPERATIONS, TIERED_OPERATIONS, rowToRule, validateRule, type FeeOpe
 import type { Ctx, Handler } from "./types.js";
 import { adminRequire2fa } from "./stepup.js";
 import * as H from "./holders.js";
+import { readIdPhoto } from "./idphoto.js";
 import { PARTNER_OPERATIONS, PROFIT_KINDS, computeProfit, rowToPartnerRule } from "./profit.js";
 import { checkFredaWebhook, fixFredaWebhook, lastWebhookCheck } from "./webhookcheck.js";
 
@@ -767,6 +768,66 @@ export const adminHandlers: Record<string, Handler> = {
       const r = await H.startBulkSend();
       await audit(c, "holders_sent_all", { queued: r.queued, alreadyRunning: r.alreadyRunning });
       return { ...r, progress: H.bulkProgress() };
+    },
+  },
+
+  /** What Freda needs for one customer, and what is missing (phone, address, ID number, photos of the ID). Super administrator (personal data). */
+  adminHolderDetail: {
+    schema: z.object({ userId: uuid }),
+    run: async (d, c) => {
+      await requireAdmin(c, "super");
+      return H.holderChecklist(d.userId);
+    },
+  },
+
+  /** Asks Didit again for this customer's ID: fills what is missing in the profile and the photos (never over a photo someone sent). */
+  adminRefreshFromDidit: {
+    schema: z.object({ userId: uuid }),
+    run: async (d, c) => {
+      await requireAdmin(c, "super");
+      const didit = await L.refillProfileFromDidit(d.userId);
+      await audit(c, "holder_didit_refreshed", { filled: didit.filled, front: didit.front, back: didit.back }, d.userId);
+      return { didit, checklist: await H.holderChecklist(d.userId) };
+    },
+  },
+
+  /** An administrator completes what Freda needs: phone, address, ID number, document type. Password again; audit log (field names only). */
+  adminSaveHolderDetails: {
+    schema: z.object({
+      userId: uuid, phoneCode: z.string().trim().max(6).optional(), phone: z.string().trim().max(20).optional(),
+      street: z.string().trim().max(120).optional(), city: z.string().trim().max(80).optional(), state: z.string().trim().max(80).optional(), postalCode: z.string().trim().max(20).optional(),
+      idNumber: z.string().trim().max(40).optional(), docType: z.enum(["NIN", "PASSPORT", "DRIVERS_LICENSE", "VOTERS_CARD"]).optional(), confirmPassword: z.string().optional(),
+    }),
+    run: async (d, c) => {
+      await requireAdmin(c, "super");
+      const { userId, confirmPassword: _pw, ...fields } = d;
+      const changed = await H.saveHolderDetails(userId, fields);
+      await audit(c, "holder_details_saved", { fields: changed }, userId);
+      return { changed, checklist: await H.holderChecklist(userId) };
+    },
+  },
+
+  /** An administrator sends the photos of the customer's ID (front and back) on their behalf (got by WhatsApp, say). Password again; audit log. */
+  adminUploadHolderId: {
+    schema: z.object({
+      userId: uuid, docType: z.enum(["NIN", "PASSPORT", "DRIVERS_LICENSE", "VOTERS_CARD"]),
+      front: z.string().max(6_000_000), back: z.string().max(6_000_000).optional(), send: z.boolean().optional(), confirmPassword: z.string().optional(),
+    }),
+    run: async (d, c) => {
+      await requireAdmin(c, "super");
+      const front = readIdPhoto(d.front, "front");
+      if (!front.ok) throw new L.AppError(front.message);
+      let back: { buffer: Buffer; mime: string; ext: string } | null = null;
+      if (d.docType !== "PASSPORT") {
+        if (!d.back) throw new L.AppError("Add the back of the document too: only a passport has no back.");
+        const b = readIdPhoto(d.back, "back");
+        if (!b.ok) throw new L.AppError(b.message);
+        back = b.photo;
+      }
+      await L.saveCardIdDocument(d.userId, { docType: d.docType, front: front.photo, back });
+      await audit(c, "holder_id_uploaded", { docType: d.docType, back: !!back, send: !!d.send }, d.userId);
+      const sent = d.send ? await H.enrollHolder(d.userId, "customer", { fresh: false }) : null;
+      return { sent: sent ? { state: sent.state, reason: sent.reason, holderId: sent.holderId } : null, checklist: await H.holderChecklist(d.userId) };
     },
   },
 

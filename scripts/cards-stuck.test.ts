@@ -1061,3 +1061,24 @@ test("send everyone who is waiting: every verified customer whose holder never r
   assert.deepEqual([pr.running, pr.total, pr.done, pr.sent, pr.needCustomer], [false, 2, 2, 1, 1]);
   assert.deepEqual(calls, ["one@example.com"], "the customer without the back of the ID is not sent: they are asked for the photo");
 });
+
+test("what Freda still needs for one customer: the checklist says what is missing, and an administrator can complete phone, address, ID number and the document type", async () => {
+  const db = world({ card_holders: [] });
+  const p = db.table("profiles")[0]!;
+  Object.assign(p, { address_postal_code: "", kyc_doc_type: "nin", kyc_doc_path: `${USER}/id-front.jpg`, kyc_doc_back_path: "", id_number: null });
+  db.table("kyc_submissions").push({ id: "k1", user_id: USER, didit_session_id: "sess-1" });
+  await inWorld(db, async () => {
+    const c = await H.holderChecklist(USER);
+    assert.deepEqual(c.missing.sort(), ["ID number", "ID photo (back)", "Postal code"].sort());
+    assert.deepEqual([c.doc.type, c.doc.backRequired, c.doc.hasFront, c.doc.hasBack, c.doc.source, c.hasDiditSession], ["NIN", true, true, false, "didit", true]);
+
+    const changed = await H.saveHolderDetails(USER, { postalCode: "HT6110", idNumber: "ABC12345", docType: "PASSPORT" });
+    assert.deepEqual(changed.sort(), ["ID number", "document type", "postal code"].sort());
+    await assert.rejects(() => H.saveHolderDetails(USER, {}), /Nothing to save/);
+    const after = await H.holderChecklist(USER);
+    // a passport needs no back: nothing is missing any more
+    assert.deepEqual(after.missing, []);
+    assert.equal(after.doc.backRequired, false);
+  });
+  assert.equal(p.address_postal_code, "HT6110");
+});

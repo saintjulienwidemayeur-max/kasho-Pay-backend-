@@ -987,8 +987,47 @@ export async function saveCardIdDocument(userId: string, a: { docType: "NIN" | "
  * the profile's back path is cleared so getFredaIdentity asks Didit for the decision and stores front and back once more.
  */
 export async function rereadKycIdentity(userId: string): Promise<FredaIdentity | null> {
-  await updateProfile(userId, { kyc_doc_back_path: null });
+  // Photos the customer (or an administrator) sent are never replaced by Didit's copies.
+  const { data: p } = await db.from("profiles").select("kyc_doc_path").eq("id", userId).single();
+  if (!String(p?.kyc_doc_path ?? "").includes("/card-id-")) await updateProfile(userId, { kyc_doc_back_path: null });
   return getFredaIdentity(userId);
+}
+
+/**
+ * Asks Didit again for everything it knows about this customer's ID and fills what is MISSING in the profile (name, birth date,
+ * ID number, country) and the photos of the document (unless the customer or an administrator sent their own).
+ * Never overwrites a value that is already there. Says what Didit gave.
+ */
+export async function refillProfileFromDidit(userId: string): Promise<{ session: boolean; filled: string[]; front: boolean; back: boolean; documentType: string | null }> {
+  const { data: sub } = await db.from("kyc_submissions").select("didit_session_id").eq("user_id", userId)
+    .not("didit_session_id", "is", null).order("created_at", { ascending: false }).limit(1).maybeSingle();
+  if (!sub?.didit_session_id) return { session: false, filled: [], front: false, back: false, documentType: null };
+  const dec = await getDecision(sub.didit_session_id);
+  const idv = Array.isArray(dec?.id_verifications) ? dec.id_verifications[0] : null;
+  if (!idv) return { session: true, filled: [], front: false, back: false, documentType: null };
+  const { data: prof } = await db.from("profiles").select("first_name, last_name, date_of_birth, id_number, country, kyc_doc_path").eq("id", userId).single();
+  const patch: Record<string, unknown> = {};
+  const filled: string[] = [];
+  const set = (k: string, v: unknown, label: string) => { patch[k] = v; filled.push(label); };
+  if (!prof?.first_name && idv.first_name) set("first_name", String(idv.first_name).slice(0, 60), "first name");
+  if (!prof?.last_name && idv.last_name) set("last_name", String(idv.last_name).slice(0, 60), "last name");
+  if (!prof?.date_of_birth && /^\d{4}-\d{2}-\d{2}$/.test(String(idv.date_of_birth ?? ""))) set("date_of_birth", idv.date_of_birth, "date of birth");
+  const docNo = idv.document_number ?? idv.personal_number;
+  if (!decryptField(prof?.id_number) && docNo && String(docNo).length >= 3) set("id_number", encryptField(String(docNo).slice(0, 40)), "ID number");
+  const iso2 = String(idv.issuing_state ?? idv.nationality ?? "").toUpperCase();
+  const country = /^[A-Z]{2}$/.test(iso2) ? iso2 : ({ HTI: "HT", USA: "US", DOM: "DO", FRA: "FR", CAN: "CA" } as Record<string, string>)[iso2];
+  if (!prof?.country && country) set("country", country, "country");
+  const own = String(prof?.kyc_doc_path ?? "").includes("/card-id-");
+  let front = false, back = false;
+  if (!own) {
+    const docs = await storeKycDocument(userId, idv);
+    Object.assign(patch, docs);
+    front = typeof docs["kyc_doc_path"] === "string"; back = typeof docs["kyc_doc_back_path"] === "string" && docs["kyc_doc_back_path"] !== "";
+    if (front) filled.push("front photo");
+    if (back) filled.push("back photo");
+  }
+  if (Object.keys(patch).length) await updateProfile(userId, patch);
+  return { session: true, filled, front: front || own, back: back || own, documentType: idv.document_type ? String(idv.document_type) : null };
 }
 
 /**

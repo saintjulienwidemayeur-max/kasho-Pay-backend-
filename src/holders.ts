@@ -774,3 +774,59 @@ export async function startBulkSend(): Promise<{ queued: number; alreadyRunning:
   })();
   return { queued: ids.length, alreadyRunning: false };
 }
+
+// ------------------------------------------------------------------ what Freda still needs, per customer (admin)
+export type ChecklistItem = { key: string; label: string; ok: boolean };
+export type HolderChecklist = {
+  userId: string; name: string; items: ChecklistItem[]; missing: string[];
+  doc: { type: string; hasFront: boolean; hasBack: boolean; backRequired: boolean; source: "customer" | "didit" | null };
+  contact: { phoneCode: string; phone: string; street: string; city: string; state: string; postalCode: string };
+  status: string; reason: string | null; holderId: string | null; lastAttemptAt: string | null; hasDiditSession: boolean;
+};
+
+export async function holderChecklist(userId: string): Promise<HolderChecklist> {
+  const { data: p } = await L.db.from("profiles").select("*").eq("id", userId).single();
+  if (!p) throw new L.AppError("Customer not found.");
+  const row = await latestRow(userId, fredaConfigured() ? fredaMode() : "sandbox");
+  const { data: sub } = await L.db.from("kyc_submissions").select("id").eq("user_id", userId).not("didit_session_id", "is", null).limit(1);
+  const type = L.mapDocType(p.kyc_doc_type);
+  const hasFront = !!p.kyc_doc_path;
+  const hasBack = !!p.kyc_doc_back_path;
+  const backRequired = type !== "PASSPORT";
+  const has = (v: unknown) => !!String(v ?? "").trim();
+  const items: ChecklistItem[] = [
+    { key: "first_name", label: "First name", ok: has(p.first_name) }, { key: "last_name", label: "Last name", ok: has(p.last_name) },
+    { key: "date_of_birth", label: "Date of birth", ok: has(p.date_of_birth) && ageYears(p.date_of_birth) >= 18 }, { key: "country", label: "Country", ok: has(p.country) && !UNSUPPORTED_COUNTRIES.has(String(p.country).toUpperCase()) },
+    { key: "id_number", label: "ID number", ok: has(decryptField(p.id_number)) },
+    { key: "phone_number", label: "Phone number", ok: has(p.phone_number) },
+    { key: "address_street", label: "Street address", ok: has(p.address_street) }, { key: "address_city", label: "City", ok: has(p.address_city) },
+    { key: "address_state", label: "State", ok: has(p.address_state) }, { key: "address_postal_code", label: "Postal code", ok: has(p.address_postal_code) },
+    { key: "doc_front", label: "ID photo (front)", ok: hasFront },
+    { key: "doc_back", label: "ID photo (back)", ok: !backRequired || hasBack },
+  ];
+  const status = !row ? "none" : String(row.verification_status ?? "none");
+  return {
+    userId, name: String(p.display_name || `${p.first_name ?? ""} ${p.last_name ?? ""}`.trim() || `@${p.username}`), items, missing: items.filter((i) => !i.ok).map((i) => i.label),
+    doc: { type, hasFront, hasBack, backRequired, source: !hasFront ? null : String(p.kyc_doc_path).includes("/card-id-") ? "customer" : "didit" },
+    contact: { phoneCode: String(p.phone_code ?? "+509"), phone: String(p.phone_number ?? ""), street: String(p.address_street ?? ""), city: String(p.address_city ?? ""), state: String(p.address_state ?? ""), postalCode: String(p.address_postal_code ?? "") },
+    status, reason: row?.failure_reason ?? null, holderId: row?.freda_holder_id ?? null, lastAttemptAt: row?.last_attempt_at ?? null, hasDiditSession: !!sub?.length,
+  };
+}
+
+/** An administrator completes what Freda needs for one customer: phone, address, ID number, document type. Only what is given is changed. */
+export async function saveHolderDetails(userId: string, d: { phoneCode?: string; phone?: string; street?: string; city?: string; state?: string; postalCode?: string; idNumber?: string; docType?: string }): Promise<string[]> {
+  const patch: Record<string, unknown> = {};
+  const changed: string[] = [];
+  const put = (k: string, v: unknown, label: string) => { patch[k] = v; changed.push(label); };
+  if (d.phone !== undefined && d.phone.replace(/\D/g, "").length >= 6) { put("phone_number", d.phone.replace(/\D/g, ""), "phone number"); if (d.phoneCode) put("phone_code", d.phoneCode.startsWith("+") ? d.phoneCode : `+${d.phoneCode}`, "phone code"); }
+  if (d.street?.trim()) put("address_street", d.street.trim(), "street address");
+  if (d.city?.trim()) put("address_city", d.city.trim(), "city");
+  if (d.state?.trim()) put("address_state", d.state.trim(), "state");
+  if (d.postalCode?.trim()) put("address_postal_code", d.postalCode.trim(), "postal code");
+  if (d.idNumber?.trim() && d.idNumber.trim().length >= 3) put("id_number", encryptField(d.idNumber.trim().slice(0, 40)), "ID number");
+  if (d.docType) put("kyc_doc_type", d.docType.toLowerCase(), "document type");
+  if (!changed.length) throw new L.AppError("Nothing to save: fill in at least one field.");
+  const { error } = await L.db.from("profiles").update(patch).eq("id", userId);
+  if (error) throw error;
+  return changed;
+}

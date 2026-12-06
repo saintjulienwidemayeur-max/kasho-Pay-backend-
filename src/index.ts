@@ -175,6 +175,9 @@ const endpointLimits: Record<string, { windowMs: number; max: number }> = {
   adminReplySupport: { windowMs: MIN, max: 30 },
   adminSendHolder: { windowMs: MIN, max: 10 },
   adminSendAllHolders: { windowMs: HOUR, max: 5 },
+  adminRefreshFromDidit: { windowMs: MIN, max: 20 },
+  adminSaveHolderDetails: { windowMs: MIN, max: 30 },
+  adminUploadHolderId: { windowMs: MIN, max: 10 },
   adminWebhookStatus: { windowMs: MIN, max: 6 },
   adminFixWebhook: { windowMs: HOUR, max: 5 },
   adminGetProfit: { windowMs: MIN, max: 20 },
@@ -259,22 +262,26 @@ const rpcLimit = (req: AuthedRequest, res: Response, next: NextFunction) => {
   const lim = endpointLimiters.get(String(req.params["name"] ?? req.path.split("/").pop()));
   return lim ? lim(req, res, next) : next();
 };
-app.post("/api/uploadCardIdFn", (req: Request, res: Response, next: NextFunction) => {
-  if (!isJsonRequest(req.header("content-type"))) return res.status(415).json({ error: { message: "Content-Type must be application/json." } });
-  return next();
-}, requireAuth, express.json({ limit: "12mb", strict: true }), generalUserLimit,
-(req: AuthedRequest, res: Response, next: NextFunction) => { req.params["name"] = "uploadCardIdFn"; return rpcLimit(req, res, next); },
-stepUp, async (req: AuthedRequest, res: Response) => {
-  const h = getHandler(handlers, "uploadCardIdFn");
-  if (!h) return res.status(404).json({ error: { message: "Unknown endpoint." } });
-  const parsed = h.schema.safeParse(req.body ?? {});
-  if (!parsed.success) return res.status(400).json({ error: { message: "Invalid request. Check the photos you chose." } });
-  try {
-    return res.json({ data: await h.run(parsed.data, req.ctx!) });
-  } catch (e) {
-    return res.status(400).json({ error: { message: L.toUserError(e).message } });
-  }
-});
+for (const bigName of ["uploadCardIdFn", "adminUploadHolderId"]) {
+  app.post(`/api/${bigName}`, (req: Request, res: Response, next: NextFunction) => {
+    if (!isJsonRequest(req.header("content-type"))) return res.status(415).json({ error: { message: "Content-Type must be application/json." } });
+    const refused = adminSiteGuard(bigName, req.header("origin")); // the admin one answers only to the admin site
+    if (refused) return res.status(403).json({ error: { message: refused, code: "ADMIN_SITE" } });
+    return next();
+  }, requireAuth, express.json({ limit: "12mb", strict: true }), generalUserLimit,
+  (req: AuthedRequest, res: Response, next: NextFunction) => { req.params["name"] = bigName; return rpcLimit(req, res, next); },
+  stepUp, async (req: AuthedRequest, res: Response) => {
+    const h = getHandler(handlers, bigName);
+    if (!h) return res.status(404).json({ error: { message: "Unknown endpoint." } });
+    const parsed = h.schema.safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: { message: "Invalid request. Check the photos you chose." } });
+    try {
+      return res.json({ data: await h.run(parsed.data, req.ctx!) });
+    } catch (e) {
+      return res.status(400).json({ error: { message: L.toUserError(e).message } });
+    }
+  });
+}
 app.post("/api/:name", (req: Request, res: Response, next: NextFunction) => {
   if (!isJsonRequest(req.header("content-type"))) return res.status(415).json({ error: { message: "Content-Type must be application/json." } });
   const refused = adminSiteGuard(req.params["name"], req.header("origin"));
