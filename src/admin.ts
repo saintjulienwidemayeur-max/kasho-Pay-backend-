@@ -657,7 +657,7 @@ export const adminHandlers: Record<string, Handler> = {
     schema: z.object({}).passthrough(),
     run: async (_d, c) => {
       await requireAdmin(c);
-      return H.holderOverview();
+      return { ...(await H.holderOverview()), bulk: H.bulkProgress(), toSend: (await H.holdersToSend()).length };
     },
   },
 
@@ -753,6 +753,20 @@ export const adminHandlers: Record<string, Handler> = {
       await audit(c, "partner_cost_saved", { operation: d.operation, percent: d.percent, flatUsd: d.flatUsd, flatHtg: d.flatHtg, thresholdUsd: d.thresholdUsd, active: d.active });
       const rules = ((await q<any[]>(L.db.from("partner_costs").select("*").order("operation"))) ?? []).map(rowToPartnerRule);
       return { rules };
+    },
+  },
+
+  /**
+   * Sends every customer whose holder never reached Freda, now (in the background, one at a time): their ID is read again from Didit,
+   * the holder is registered and its ID submitted. Those who lack the back of their ID are told once. Super administrator; password again.
+   */
+  adminSendAllHolders: {
+    schema: z.object({ confirmPassword: z.string().optional() }).passthrough(),
+    run: async (_d, c) => {
+      await requireAdmin(c, "super");
+      const r = await H.startBulkSend();
+      await audit(c, "holders_sent_all", { queued: r.queued, alreadyRunning: r.alreadyRunning });
+      return { ...r, progress: H.bulkProgress() };
     },
   },
 

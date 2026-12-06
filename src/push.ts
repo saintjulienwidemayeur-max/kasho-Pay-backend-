@@ -78,6 +78,8 @@ const exact = (s: string, fr: string): [RegExp, () => string] => [new RegExp(`^$
 export const PUSH_RULES: Rule[] = [
   // The body is a reply an administrator wrote: it is sent as written, only the title is translated.
   { title: "Reply from Kasho Pay support", fr: "Réponse du support Kasho Pay", bodies: [], freeText: true },
+  { title: "Add the back of your ID", fr: "Ajoutez le verso de votre pièce", bodies: [exact("The card issuer needs a photo of the back of your ID document. Open Cards and add it to create your card.",
+    "L'émetteur des cartes a besoin d'une photo du verso de votre pièce d'identité. Ouvrez Cartes et ajoutez-la pour créer votre carte.")] },
   { title: "Card profile verified", fr: "Profil de carte vérifié", bodies: [exact("You can now create your card. It works with Apple Pay and Google Pay.",
     "Vous pouvez maintenant créer votre carte. Elle fonctionne avec Apple Pay et Google Pay.")] },
   { title: "Card profile not verified", fr: "Profil de carte non vérifié", bodies: [exact("The card issuer could not verify your identity. Open Cards to see what to do.",

@@ -38,7 +38,8 @@ export type HolderInfo = {
 
 /** What enrollHolder reads outside the database (replaced in the tests). */
 export const deps = {
-  identity: (userId: string) => L.getFredaIdentity(userId),
+  /** `reread`: ask Didit for the ID document again (the back may be there now). */
+  identity: (userId: string, reread = false) => (reread ? L.rereadKycIdentity(userId) : L.getFredaIdentity(userId)),
   email: async (userId: string): Promise<string> => String((await supabaseAdmin.auth.admin.getUserById(userId)).data?.user?.email ?? ""),
 };
 
@@ -61,7 +62,7 @@ const HOLDER_FAILED_MESSAGE = "The card issuer could not verify your identity. P
 const HOLDER_ERRORS: Record<string, string> = {
   HOLDER_UNDERAGE: "The card holder must be at least 18 years old.",
   HOLDER_COUNTRY_UNSUPPORTED: "Cards cannot be issued for this country.",
-  HOLDER_DOCUMENT_BACK_REQUIRED: "The card issuer needs the back of your ID document. Please contact support.",
+  HOLDER_DOCUMENT_BACK_REQUIRED: "The card issuer needs the back of your ID document. Add a photo of the back below.",
   HOLDER_VERIFICATION_LIMIT: "Too many verification attempts today. Please try again tomorrow.",
   MISSING_FIELDS: "Some details of your profile are missing. Please complete your profile.",
   INVALID_PHOTO: "The photo of your ID document could not be used. Please contact support.",
@@ -72,6 +73,15 @@ const FIELD_NAMES: Record<string, string> = {
   first_name: "first name", last_name: "last name", date_of_birth: "date of birth", country: "country", id_number: "ID number",
   phone_number: "phone number", address_street: "street address", address_city: "city", address_state: "state", address_postal_code: "postal code",
 };
+
+export const BACK_NOTICE_TITLE = "Add the back of your ID";
+
+/** True when the customer already got this notification in the last `days` days. */
+async function alreadyTold(userId: string, title: string, days: number): Promise<boolean> {
+  const since = new Date(Date.now() - days * 24 * 3600_000).toISOString();
+  const { data } = await L.db.from("notifications").select("id").eq("user_id", userId).eq("title", title).gt("created_at", since).limit(1);
+  return !!data?.length;
+}
 
 /** The customer's real e-mail (an address tagged by a test version, name+kpxxxxxx@host, is turned back into it). */
 export const realEmail = (e: unknown) => String(e ?? "").replace(/\+kp[a-f0-9]{6}@/i, "@");
@@ -235,21 +245,27 @@ export async function enrollHolder(userId: string, why: "kyc" | "backfill" | "cu
     await saveRow(row, userId, mode, { last_attempt_at: now, verification_status: "needs_profile", failure_reason: null });
     return none("needs_profile", `Please complete your profile: ${missing.join(", ")}.`, missing);
   }
-  const fail = async (reason: string, holderId: string | null = row?.freda_holder_id ?? null): Promise<HolderInfo> => {
+  const fail = async (reason: string, holderId: string | null = row?.freda_holder_id ?? null, askBack = false): Promise<HolderInfo> => {
     // Nothing (more) was sent to Freda: say it, with the reason, so the logs always tell whether a holder went out.
     console.error("[holder] NOT sent to Freda (", why, "):", userId.slice(0, 8), "-", reason.slice(0, 200));
     await saveRow(row, userId, mode, { last_attempt_at: now, verification_status: "failed", failure_reason: reason });
-    await announce(userId, row?.verification_status, "failed");
+    // The back of the ID is the one thing only the customer can add: tell them (at most every 3 days).
+    if (askBack && !(await alreadyTold(userId, BACK_NOTICE_TITLE, 3))) {
+      await L.notify(userId, "Add the back of your ID", "The card issuer needs a photo of the back of your ID document. Open Cards and add it to create your card.");
+      console.log("[holder] asked", userId.slice(0, 8), "for the back of the ID");
+    }
+    if (!askBack) await announce(userId, row?.verification_status, "failed"); // the back of the ID has its own, clearer message
     return { state: "failed", reason, missing: [], holderId, canRetry: true };
   };
   if (!(ageYears(p.date_of_birth) >= 18)) return fail(HOLDER_ERRORS["HOLDER_UNDERAGE"]!);
   const country = String(p.country ?? "").toUpperCase();
   if (UNSUPPORTED_COUNTRIES.has(country)) return fail(HOLDER_ERRORS["HOLDER_COUNTRY_UNSUPPORTED"]!);
 
-  const identity = await deps.identity(userId);
+  let identity = await deps.identity(userId);
   if (!identity) return fail("We could not read your ID document. Please contact support.");
-  // The new issuer needs the back of every ID document except a passport.
-  if (identity.type !== "PASSPORT" && !identity.imageBackUrl) return fail(HOLDER_ERRORS["HOLDER_DOCUMENT_BACK_REQUIRED"]!);
+  // The new issuer needs the back of every ID document except a passport. Didit may have it now (or its download failed before): read it again.
+  if (identity.type !== "PASSPORT" && !identity.imageBackUrl) identity = (await deps.identity(userId, true)) ?? identity;
+  if (identity.type !== "PASSPORT" && !identity.imageBackUrl) return fail(HOLDER_ERRORS["HOLDER_DOCUMENT_BACK_REQUIRED"]!, row?.freda_holder_id ?? null, true);
 
   // What goes to Freda, in kinds and sizes only (never the images): Freda refuses cut-off, blurry or screenshot photos.
   const kind = (u: unknown) => (typeof u !== "string" ? "none" : u.startsWith("data:") ? `base64 ${Math.round(u.length / 1024)} KB` : "https link");
@@ -710,4 +726,51 @@ export async function holderOverview(): Promise<{ mode: string; total: number; c
   const counts: Record<string, number> = { none: 0, needs_profile: 0, registered: 0, submitted: 0, verified: 0, failed: 0 };
   for (const i of items) counts[i.status] = (counts[i.status] ?? 0) + 1;
   return { mode, total: items.length, counts, items };
+}
+
+// ------------------------------------------------------------------ send everyone who is waiting (admin button)
+export type BulkProgress = { running: boolean; total: number; done: number; sent: number; needCustomer: number; failed: number; startedAt: string | null; finishedAt: string | null };
+const bulk: BulkProgress = { running: false, total: 0, done: 0, sent: 0, needCustomer: 0, failed: 0, startedAt: null, finishedAt: null };
+export const bulkProgress = (): BulkProgress => ({ ...bulk });
+
+/** The customers with a verified KYC whose holder never reached Freda (never sent, or refused before it was created), and who can be sent. */
+export async function holdersToSend(): Promise<string[]> {
+  const mode = fredaConfigured() ? fredaMode() : "sandbox";
+  const { data: profiles, error } = await L.db.from("profiles").select("id").eq("kyc_status", "verified").order("updated_at", { ascending: false }).limit(2000);
+  if (error) throw error;
+  const { data: rows } = await L.db.from("card_holders").select("user_id, freda_holder_id, program_enrolled_at, verification_status").eq("mode", mode);
+  const sent = new Set<string>();
+  for (const r of rows ?? []) if (r.freda_holder_id && r.program_enrolled_at) sent.add(String(r.user_id));
+  return (profiles ?? []).map((p: any) => String(p.id)).filter((id: string) => !sent.has(id));
+}
+
+/**
+ * Sends every waiting customer to Freda now, one at a time in the background (the admin request answers at once): the ID is read
+ * again from Didit, the holder is registered and its ID submitted. Those who still lack the back of their ID are told once (the card
+ * page lets them add it). Only one run at a time. Returns how many were queued.
+ */
+export async function startBulkSend(): Promise<{ queued: number; alreadyRunning: boolean }> {
+  if (bulk.running) return { queued: bulk.total, alreadyRunning: true };
+  const ids = await holdersToSend();
+  Object.assign(bulk, { running: true, total: ids.length, done: 0, sent: 0, needCustomer: 0, failed: 0, startedAt: new Date().toISOString(), finishedAt: null });
+  console.log("[holder] bulk send started:", ids.length, "customers");
+  void (async () => {
+    for (const id of ids) {
+      try {
+        const info = await enrollHolder(id, "backfill", { fresh: false });
+        if (info.holderId && (info.state === "pending" || info.state === "ready")) bulk.sent += 1;
+        else if (info.state === "needs_profile" || /back of your ID|ID document/.test(info.reason ?? "")) bulk.needCustomer += 1;
+        else bulk.failed += 1;
+      } catch (e) {
+        bulk.failed += 1;
+        console.error("[holder] bulk send", id.slice(0, 8), (e as Error).message);
+      }
+      bulk.done += 1;
+      await new Promise((r) => setTimeout(r, 1500)); // Freda allows 100 calls a minute: a customer takes about 4
+    }
+    bulk.running = false;
+    bulk.finishedAt = new Date().toISOString();
+    console.log(`[holder] bulk send finished: ${bulk.sent} sent, ${bulk.needCustomer} need the customer, ${bulk.failed} failed`);
+  })();
+  return { queued: ids.length, alreadyRunning: false };
 }

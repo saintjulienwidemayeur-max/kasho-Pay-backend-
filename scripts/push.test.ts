@@ -118,6 +118,7 @@ const SAMPLES: Record<string, string[]> = {
   "Money received": ["Marie sent you $12.00"],
   "Money sent": ["$12.00 sent to Jean", "$12.00 sent to Jean (fee $0.50)"],
   "Reply from Kasho Pay support": ["Your identity check works again, please try once more."],
+  "Add the back of your ID": ["The card issuer needs a photo of the back of your ID document. Open Cards and add it to create your card."],
   "Card profile verified": ["You can now create your card. It works with Apple Pay and Google Pay."],
   "Card profile not verified": ["The card issuer could not verify your identity. Open Cards to see what to do."],
   "Dispute submitted": ["DSP-12345 for Money sent"],

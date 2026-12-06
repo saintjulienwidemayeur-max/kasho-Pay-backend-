@@ -1011,3 +1011,53 @@ test("a verified holder is never sent to Freda again by accident (no 'refused' f
   }));
   assert.equal(db.table("card_holders")[0]!.verification_status, "verified");
 });
+
+test("a customer without the back of the ID: Didit is read again (the back may be there now); if it is still missing, the customer is told ONCE and the card page asks for the photo", async () => {
+  const noBack = { ...IDENTITY, imageBackUrl: undefined };
+  // 1) Didit has the back the second time: the holder is sent
+  const db = world({ card_holders: [] });
+  let rereads = 0;
+  await inWorld(db, () => withDeps({}, async () => {
+    H.deps.identity = (async (_u: string, reread = false) => { if (reread) { rereads++; return IDENTITY; } return noBack; }) as any;
+    freda.createHolder = (async () => ({ id: "mpc_b", holder: { id: "mpc_b", status: "enrolled" } })) as any;
+    freda.restartHolderVerification = (async () => ({ restarted: true })) as any;
+    const info = await H.enrollHolder(USER, "backfill");
+    assert.deepEqual([info.state, info.holderId], ["pending", "mpc_b"]);
+  }));
+  assert.equal(rereads, 1);
+
+  // 2) still missing: refused with an actionable message, the customer is notified once in 3 days
+  const db2 = world({ card_holders: [] });
+  await inWorld(db2, () => withDeps({ identity: noBack }, async () => {
+    for (let i = 0; i < 3; i++) {
+      const info = await H.enrollHolder(USER, "backfill");
+      assert.equal(info.state, "failed");
+      assert.match(info.reason!, /Add a photo of the back below/);
+    }
+  }));
+  assert.deepEqual(notifications(db2), ["Add the back of your ID"], "asked once, not at every try");
+});
+
+test("send everyone who is waiting: every verified customer whose holder never reached Freda is sent in the background, one at a time; progress is kept; one run at a time", async () => {
+  const O1 = "55555555-5555-5555-5555-555555555555", O2 = "66666666-6666-6666-6666-666666666666";
+  const db = world({ card_holders: [holderRow({ verification_status: "docs_sent", program_enrolled_at: iso(3_600_000) })] });
+  for (const id of [O1, O2]) db.table("profiles").push({ ...db.table("profiles")[0]!, id });
+  db.table("wallets").push({ user_id: O1, balance: 0 }, { user_id: O2, balance: 0 });
+  const ids = (await inWorld(db, () => H.holdersToSend())) as string[];
+  assert.deepEqual(ids.sort(), [O1, O2].sort(), "the customer already at Freda is not sent again");
+  const calls: string[] = [];
+  const noBack = { ...IDENTITY, imageBackUrl: undefined };
+  await inWorld(db, () => withDeps({}, async () => {
+    H.deps.identity = (async (u: string) => (u === O2 ? noBack : IDENTITY)) as any;
+    H.deps.email = (async (u: string) => (u === O1 ? "one@example.com" : "two@example.com")) as any;
+    freda.createHolder = (async (b: any) => { calls.push(b.email); return { id: `mpc_${b.email.slice(0, 3)}`, holder: { status: "enrolled" } }; }) as any;
+    freda.restartHolderVerification = (async () => ({ restarted: true })) as any;
+    const started = await H.startBulkSend();
+    assert.equal(started.queued, 2);
+    assert.equal((await H.startBulkSend()).alreadyRunning, true, "one run at a time");
+    for (let i = 0; i < 100 && H.bulkProgress().running; i++) await new Promise((r) => setTimeout(r, 100));
+  }));
+  const pr = H.bulkProgress();
+  assert.deepEqual([pr.running, pr.total, pr.done, pr.sent, pr.needCustomer], [false, 2, 2, 1, 1]);
+  assert.deepEqual(calls, ["one@example.com"], "the customer without the back of the ID is not sent: they are asked for the photo");
+});

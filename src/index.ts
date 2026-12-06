@@ -174,6 +174,7 @@ const endpointLimits: Record<string, { windowMs: number; max: number }> = {
   adminSetRate: { windowMs: MIN, max: 5 },
   adminReplySupport: { windowMs: MIN, max: 30 },
   adminSendHolder: { windowMs: MIN, max: 10 },
+  adminSendAllHolders: { windowMs: HOUR, max: 5 },
   adminWebhookStatus: { windowMs: MIN, max: 6 },
   adminFixWebhook: { windowMs: HOUR, max: 5 },
   adminGetProfit: { windowMs: MIN, max: 20 },

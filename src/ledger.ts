@@ -983,6 +983,15 @@ export async function saveCardIdDocument(userId: string, a: { docType: "NIN" | "
 }
 
 /**
+ * Reads the ID document from Didit again (a decision can give the back of the document later, or the first download of it failed):
+ * the profile's back path is cleared so getFredaIdentity asks Didit for the decision and stores front and back once more.
+ */
+export async function rereadKycIdentity(userId: string): Promise<FredaIdentity | null> {
+  await updateProfile(userId, { kyc_doc_back_path: null });
+  return getFredaIdentity(userId);
+}
+
+/**
  * Builds the `identity` object Freda requires on POST /v1/cards/holders from the user's Didit KYC.
  * Users verified before this feature are refreshed from their Didit decision (front image, and the back when it was never fetched).
  */
