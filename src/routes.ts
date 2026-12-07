@@ -14,7 +14,6 @@ import { MAX_SUBSCRIPTIONS_PER_USER, isAllowedPushEndpoint, pushConfigured, push
 import { createSession, diditConfigured, getDecision, mapStatus } from "./didit.js";
 import { linkStillValid, mentionsIdentityVerification, pickVerification, safeHttpsUrl } from "./verification.js";
 import * as H from "./holders.js";
-import { readIdPhoto } from "./idphoto.js";
 
 export type { Ctx } from "./types.js";
 type Handler = import("./types.js").Handler;
@@ -390,8 +389,13 @@ export const handlers: Record<string, Handler> = {
       const info = await H.holderInfo(c.userId, { refresh: true });
       // A verified customer who was never registered (or whose profile was just completed) is registered now; while an attempt is
       // recent, the screen just waits (it polls this every few seconds).
-      if (info.state === "none") return info.canRetry ? H.enrollHolder(c.userId, "customer") : { ...info, state: "pending" as const, reason: H.HOLDER_PENDING_MESSAGE };
-      return info;
+      const out = info.state === "none" ? (info.canRetry ? await H.enrollHolder(c.userId, "customer") : { ...info, state: "pending" as const, reason: H.HOLDER_PENDING_MESSAGE }) : info;
+      // Which photos of the ID are already saved: only the missing one has to be sent when the holder failed.
+      if (out.state === "failed" || out.state === "needs_profile") {
+        const doc = (await H.holderChecklist(c.userId).catch(() => null))?.doc;
+        if (doc) return { ...out, photos: { front: doc.hasFront, back: doc.hasBack, backRequired: doc.backRequired } };
+      }
+      return out;
     },
   },
 
@@ -402,22 +406,13 @@ export const handlers: Record<string, Handler> = {
   uploadCardIdFn: {
     schema: z.object({
       docType: z.enum(["NIN", "PASSPORT", "DRIVERS_LICENSE", "VOTERS_CARD"]),
-      front: z.string().max(6_000_000),
+      front: z.string().max(6_000_000).optional(),
       back: z.string().max(6_000_000).optional(),
     }),
     run: async (d, c) => {
-      const front = readIdPhoto(d.front, "front");
-      if (!front.ok) throw new L.AppError(front.message);
-      let back: { buffer: Buffer; mime: string; ext: string } | null = null;
-      if (d.docType !== "PASSPORT") {
-        if (!d.back) throw new L.AppError("Add the back of the document too: only a passport has no back.");
-        const b = readIdPhoto(d.back, "back");
-        if (!b.ok) throw new L.AppError(b.message);
-        back = b.photo;
-      }
       const cur = await H.holderInfo(c.userId);
       if (cur.state === "needs_kyc") throw new L.AppError("Verify your identity before creating a card.");
-      await L.saveCardIdDocument(c.userId, { docType: d.docType, front: front.photo, back });
+      await L.saveCardIdPhotos(c.userId, { docType: d.docType, front: d.front, back: d.back });
       // Sent again with the new photos: a refused holder is restarted, a holder that was never created is created.
       return H.enrollHolder(c.userId, "customer", { fresh: false });
     },

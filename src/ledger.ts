@@ -7,6 +7,7 @@ import { FeeError, loadFeeRules, type FeeRule } from "./fees.js";
 import { isSafeRemoteUrl } from "./security.js";
 import { DiditError } from "./didit.js";
 import { sendPushToUser } from "./push.js";
+import { readIdPhoto } from "./idphoto.js";
 import { mentionsIdentityVerification, pickVerification, type Verification } from "./verification.js";
 
 // supabaseAdmin is intentionally loosely typed here (rpc results, jsonb meta).
@@ -967,7 +968,20 @@ async function updateProfile(userId: string, patch: Record<string, unknown>) {
  * Keeps the ID photos the customer sent for the card holder (private bucket) and makes them the document used for Freda:
  * the profile points at them instead of the Didit copies. `back` is null for a passport (kyc_doc_back_path "" = checked, none).
  */
-export async function saveCardIdDocument(userId: string, a: { docType: "NIN" | "PASSPORT" | "DRIVERS_LICENSE" | "VOTERS_CARD"; front: { buffer: Buffer; mime: string; ext: string }; back: { buffer: Buffer; mime: string; ext: string } | null }): Promise<void> {
+export async function saveCardIdPhotos(userId: string, a: { docType: "NIN" | "PASSPORT" | "DRIVERS_LICENSE" | "VOTERS_CARD"; front?: string | undefined; back?: string | undefined }): Promise<{ front: boolean; back: boolean }> {
+  // Only the side that is missing may be sent: the other one is kept (a front from Didit, say, when only the back was missing).
+  const { data: cur } = await db.from("profiles").select("kyc_doc_path, kyc_doc_back_path").eq("id", userId).single();
+  const keptFront = !!cur?.kyc_doc_path;
+  const keptBack = !!cur?.kyc_doc_back_path;
+  const front = a.front ? readIdPhoto(a.front, "front") : null;
+  if (front && !front.ok) throw new AppError(front.message);
+  let back: ReturnType<typeof readIdPhoto> | null = null;
+  if (a.docType !== "PASSPORT" && a.back) back = readIdPhoto(a.back, "back");
+  if (back && !back.ok) throw new AppError(back.message);
+  if (!front && !back) throw new AppError(a.docType === "PASSPORT" ? "Add the photo of the passport." : "Choose at least one photo: the front, the back, or both.");
+  if (!front && !keptFront) throw new AppError("Add the front photo too: none is saved yet.");
+  if (a.docType !== "PASSPORT" && !back && !keptBack) throw new AppError("Add the back of the document too: only a passport has no back.");
+
   await db.storage.createBucket(KYC_BUCKET, { public: false }).catch(() => {}); // already exists is fine
   const stamp = Date.now();
   const put = async (side: "front" | "back", f: { buffer: Buffer; mime: string; ext: string }) => {
@@ -976,10 +990,12 @@ export async function saveCardIdDocument(userId: string, a: { docType: "NIN" | "
     if (error) throw new AppError("We could not save your photo. Please try again.");
     return path;
   };
-  const front = await put("front", a.front);
-  const back = a.back ? await put("back", a.back) : "";
-  // mapDocType reads "passport" / "driv..." / "vot..." and takes anything else as a national ID card
-  await updateProfile(userId, { kyc_doc_type: a.docType.toLowerCase(), kyc_doc_path: front, kyc_doc_back_path: back });
+  const patch: Record<string, unknown> = { kyc_doc_type: a.docType.toLowerCase() }; // mapDocType reads "passport" / "driv..." / "vot..."; anything else is a national ID card
+  if (front?.ok) patch["kyc_doc_path"] = await put("front", front.photo);
+  if (a.docType === "PASSPORT") patch["kyc_doc_back_path"] = ""; // checked, none
+  else if (back?.ok) patch["kyc_doc_back_path"] = await put("back", back.photo);
+  await updateProfile(userId, patch);
+  return { front: !!front || keptFront, back: a.docType === "PASSPORT" || !!back || keptBack };
 }
 
 /**

@@ -1082,3 +1082,30 @@ test("what Freda still needs for one customer: the checklist says what is missin
   });
   assert.equal(p.address_postal_code, "HT6110");
 });
+
+test("only the missing side of the ID may be sent: a back alone when the front is already kept (from Didit); neither, or a back that is still missing, is refused", async () => {
+  const { png, jpeg } = await import("./idphoto.test.js");
+  const dataUrl = (b: Buffer, mime: string) => `data:${mime};base64,${b.toString("base64")}`;
+  const front = dataUrl(jpeg(1600, 1000), "image/jpeg"), back = dataUrl(png(1200, 800), "image/png");
+  const uploads: string[] = [];
+  const keep = L.db.storage;
+  Object.defineProperty(L.db, "storage", { configurable: true, value: { createBucket: async () => ({}), from: () => ({ upload: async (path: string) => { uploads.push(path); return { error: null }; } }) } });
+  try {
+    const db = world({ card_holders: [] });
+    Object.assign(db.table("profiles")[0]!, { kyc_doc_type: "nin", kyc_doc_path: `${USER}/id-front.jpg`, kyc_doc_back_path: "" }); // Didit gave the front only
+    await inWorld(db, async () => {
+      await assert.rejects(() => L.saveCardIdPhotos(USER, { docType: "NIN" }), /at least one photo/);
+      await assert.rejects(() => L.saveCardIdPhotos(USER, { docType: "NIN", front }), /back of the document/, "the back is still missing");
+      const r = await L.saveCardIdPhotos(USER, { docType: "NIN", back });
+      assert.deepEqual(r, { front: true, back: true });
+    });
+    const p = db.table("profiles")[0]!;
+    assert.equal(p.kyc_doc_path, `${USER}/id-front.jpg`, "the front kept from Didit is not touched");
+    assert.ok(p.kyc_doc_back_path.includes("card-id-back"));
+    assert.equal(uploads.length, 1, "only the back was stored");
+
+    // nothing kept at all: a back alone is not enough
+    const db2 = world({ card_holders: [] });
+    await inWorld(db2, async () => { await assert.rejects(() => L.saveCardIdPhotos(USER, { docType: "NIN", back }), /front photo too/); });
+  } finally { Object.defineProperty(L.db, "storage", { configurable: true, value: keep }); }
+});

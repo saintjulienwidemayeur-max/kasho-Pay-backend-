@@ -12,7 +12,6 @@ import { FEE_OPERATIONS, TIERED_OPERATIONS, rowToRule, validateRule, type FeeOpe
 import type { Ctx, Handler } from "./types.js";
 import { adminRequire2fa } from "./stepup.js";
 import * as H from "./holders.js";
-import { readIdPhoto } from "./idphoto.js";
 import { PARTNER_OPERATIONS, PROFIT_KINDS, computeProfit, rowToPartnerRule } from "./profit.js";
 import { checkFredaWebhook, fixFredaWebhook, lastWebhookCheck } from "./webhookcheck.js";
 
@@ -811,23 +810,14 @@ export const adminHandlers: Record<string, Handler> = {
   adminUploadHolderId: {
     schema: z.object({
       userId: uuid, docType: z.enum(["NIN", "PASSPORT", "DRIVERS_LICENSE", "VOTERS_CARD"]),
-      front: z.string().max(6_000_000), back: z.string().max(6_000_000).optional(), send: z.boolean().optional(), confirmPassword: z.string().optional(),
+      front: z.string().max(6_000_000).optional(), back: z.string().max(6_000_000).optional(), send: z.boolean().optional(), confirmPassword: z.string().optional(),
     }),
     run: async (d, c) => {
       await requireAdmin(c, "super");
-      const front = readIdPhoto(d.front, "front");
-      if (!front.ok) throw new L.AppError(front.message);
-      let back: { buffer: Buffer; mime: string; ext: string } | null = null;
-      if (d.docType !== "PASSPORT") {
-        if (!d.back) throw new L.AppError("Add the back of the document too: only a passport has no back.");
-        const b = readIdPhoto(d.back, "back");
-        if (!b.ok) throw new L.AppError(b.message);
-        back = b.photo;
-      }
-      await L.saveCardIdDocument(d.userId, { docType: d.docType, front: front.photo, back });
-      await audit(c, "holder_id_uploaded", { docType: d.docType, back: !!back, send: !!d.send }, d.userId);
+      const kept = await L.saveCardIdPhotos(d.userId, { docType: d.docType, front: d.front, back: d.back });
+      await audit(c, "holder_id_uploaded", { docType: d.docType, front: !!d.front, back: !!d.back, send: !!d.send }, d.userId);
       const sent = d.send ? await H.enrollHolder(d.userId, "customer", { fresh: false }) : null;
-      return { sent: sent ? { state: sent.state, reason: sent.reason, holderId: sent.holderId } : null, checklist: await H.holderChecklist(d.userId) };
+      return { kept, sent: sent ? { state: sent.state, reason: sent.reason, holderId: sent.holderId } : null, checklist: await H.holderChecklist(d.userId) };
     },
   },
 
