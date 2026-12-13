@@ -710,12 +710,14 @@ export type HolderOverviewRow = {
   userId: string; name: string; holderId: string | null; email: string | null;
   /** none (never sent), needs_profile, registered (at Freda, ID not submitted), submitted (ID submitted, waiting), verified, failed */
   status: string; reason: string | null; sentAt: string | null; lastAttemptAt: string | null; checkedAt: string | null;
+  /** Still not at Freda (or its ID not submitted) more than 24 h after the KYC / the first try: somebody has to look. */
+  stuck: boolean;
 };
 
 /** Every customer whose KYC is verified, with where their card holder is. Newest KYC first, at most 500. */
-export async function holderOverview(): Promise<{ mode: string; total: number; counts: Record<string, number>; items: HolderOverviewRow[] }> {
+export async function holderOverview(): Promise<{ mode: string; total: number; counts: Record<string, number>; stuck: number; items: HolderOverviewRow[] }> {
   const mode = fredaConfigured() ? fredaMode() : "sandbox";
-  const { data: profiles, error } = await L.db.from("profiles").select("id, display_name, first_name, last_name, username").eq("kyc_status", "verified").order("updated_at", { ascending: false }).limit(500);
+  const { data: profiles, error } = await L.db.from("profiles").select("id, display_name, first_name, last_name, username, updated_at").eq("kyc_status", "verified").order("updated_at", { ascending: false }).limit(500);
   if (error) throw error;
   const { data: holders, error: hErr } = await L.db.from("card_holders").select("*").eq("mode", mode).order("created_at", { ascending: false });
   if (hErr) throw hErr;
@@ -727,7 +729,10 @@ export async function holderOverview(): Promise<{ mode: string; total: number; c
     const vs = String(h?.verification_status ?? "");
     // registered = at Freda but the ID photo was not submitted ("à vérifier"); submitted = the ID was submitted, waiting for the decision
     const status = !h ? "none" : vs === "verified" ? "verified" : vs === "failed" ? (h?.freda_holder_id ? "failed" : "none") : vs === "needs_profile" ? "needs_profile" : !sent ? "none" : vs === "docs_sent" ? "submitted" : "registered";
+    const since = Date.parse(String(h?.created_at ?? p.updated_at ?? ""));
+    const stuck = ["none", "needs_profile", "registered"].includes(status) && Number.isFinite(since) && Date.now() - since > 24 * 3600_000;
     return {
+      stuck,
       userId: String(p.id), name: String(p.display_name || `${p.first_name ?? ""} ${p.last_name ?? ""}`.trim() || `@${p.username}`),
       holderId: h?.freda_holder_id ?? null, email: h?.email ?? null, status, reason: h?.failure_reason ?? null,
       sentAt: h?.program_enrolled_at ?? null, lastAttemptAt: h?.last_attempt_at ?? null, checkedAt: h?.checked_at ?? null,
@@ -735,7 +740,7 @@ export async function holderOverview(): Promise<{ mode: string; total: number; c
   });
   const counts: Record<string, number> = { none: 0, needs_profile: 0, registered: 0, submitted: 0, verified: 0, failed: 0 };
   for (const i of items) counts[i.status] = (counts[i.status] ?? 0) + 1;
-  return { mode, total: items.length, counts, items };
+  return { mode, total: items.length, counts, stuck: items.filter((i) => i.stuck).length, items };
 }
 
 // ------------------------------------------------------------------ send everyone who is waiting (admin button)
