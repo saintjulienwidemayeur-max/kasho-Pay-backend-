@@ -955,6 +955,14 @@ export async function storeKycDocument(userId: string, idv: any): Promise<Record
   return out;
 }
 
+/** Photos sent by the customer or an administrator are never replaced by Didit's: drops, from a Didit patch, the sides already sent by hand. */
+function keepOwnPhotos(patch: Record<string, unknown>, cur: { kyc_doc_path?: unknown; kyc_doc_back_path?: unknown } | null | undefined) {
+  const own = (v: unknown) => String(v ?? "").includes("/card-id-");
+  if (own(cur?.kyc_doc_path)) { delete patch["kyc_doc_path"]; delete patch["kyc_doc_type"]; }
+  if (own(cur?.kyc_doc_back_path)) delete patch["kyc_doc_back_path"];
+  return patch;
+}
+
 /**
  * Saves profile fields. If the database has not received the `kyc_doc_back_path` migration yet, that one field is
  * dropped instead of losing the whole update (KYC approval must never depend on it).
@@ -1011,9 +1019,7 @@ export async function rereadKycIdentity(userId: string): Promise<FredaIdentity |
   // Photos the customer (or an administrator) sent are never replaced by Didit's copies.
   // A side sent by the customer or an administrator (front OR back) is kept: only a back that came from Didit is cleared.
   const { data: p } = await db.from("profiles").select("kyc_doc_path, kyc_doc_back_path").eq("id", userId).single();
-  const ownBack = String(p?.kyc_doc_back_path ?? "").includes("/card-id-");
-  const ownFront = String(p?.kyc_doc_path ?? "").includes("/card-id-");
-  if (!ownBack && !ownFront) await updateProfile(userId, { kyc_doc_back_path: null });
+  if (!String(p?.kyc_doc_back_path ?? "").includes("/card-id-")) await updateProfile(userId, { kyc_doc_back_path: null });
   return getFredaIdentity(userId);
 }
 
@@ -1041,17 +1047,16 @@ export async function refillProfileFromDidit(userId: string): Promise<{ session:
   const iso2 = String(idv.issuing_state ?? idv.nationality ?? "").toUpperCase();
   const country = /^[A-Z]{2}$/.test(iso2) ? iso2 : ({ HTI: "HT", USA: "US", DOM: "DO", FRA: "FR", CAN: "CA" } as Record<string, string>)[iso2];
   if (!prof?.country && country) set("country", country, "country");
-  const own = String(prof?.kyc_doc_path ?? "").includes("/card-id-") || String(prof?.kyc_doc_back_path ?? "").includes("/card-id-");
-  let front = false, back = false;
-  if (!own) {
-    const docs = await storeKycDocument(userId, idv);
-    Object.assign(patch, docs);
-    front = typeof docs["kyc_doc_path"] === "string"; back = typeof docs["kyc_doc_back_path"] === "string" && docs["kyc_doc_back_path"] !== "";
-    if (front) filled.push("front photo");
-    if (back) filled.push("back photo");
-  }
+  const ownFront = String(prof?.kyc_doc_path ?? "").includes("/card-id-");
+  const ownBack = String(prof?.kyc_doc_back_path ?? "").includes("/card-id-");
+  const docs = keepOwnPhotos(await storeKycDocument(userId, idv), prof);
+  Object.assign(patch, docs);
+  const front = ownFront || typeof docs["kyc_doc_path"] === "string";
+  const back = ownBack || (typeof docs["kyc_doc_back_path"] === "string" && docs["kyc_doc_back_path"] !== "");
+  if (!ownFront && typeof docs["kyc_doc_path"] === "string") filled.push("front photo");
+  if (!ownBack && back) filled.push("back photo");
   if (Object.keys(patch).length) await updateProfile(userId, patch);
-  return { session: true, filled, front: front || own, back: back || own, documentType: idv.document_type ? String(idv.document_type) : null };
+  return { session: true, filled, front, back, documentType: idv.document_type ? String(idv.document_type) : null };
 }
 
 /**
@@ -1078,7 +1083,7 @@ export async function getFredaIdentity(userId: string): Promise<FredaIdentity | 
       if (sub?.didit_session_id) {
         const dec = await getDecision(sub.didit_session_id);
         const idv = Array.isArray(dec?.id_verifications) ? dec.id_verifications[0] : null;
-        const patch = await storeKycDocument(userId, idv);
+        const patch = keepOwnPhotos(await storeKycDocument(userId, idv), prof);
         if (Object.keys(patch).length) await updateProfile(userId, patch);
         prof = await load();
       }
