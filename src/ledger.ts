@@ -1004,8 +1004,11 @@ export async function saveCardIdPhotos(userId: string, a: { docType: "NIN" | "PA
  */
 export async function rereadKycIdentity(userId: string): Promise<FredaIdentity | null> {
   // Photos the customer (or an administrator) sent are never replaced by Didit's copies.
-  const { data: p } = await db.from("profiles").select("kyc_doc_path").eq("id", userId).single();
-  if (!String(p?.kyc_doc_path ?? "").includes("/card-id-")) await updateProfile(userId, { kyc_doc_back_path: null });
+  // A side sent by the customer or an administrator (front OR back) is kept: only a back that came from Didit is cleared.
+  const { data: p } = await db.from("profiles").select("kyc_doc_path, kyc_doc_back_path").eq("id", userId).single();
+  const ownBack = String(p?.kyc_doc_back_path ?? "").includes("/card-id-");
+  const ownFront = String(p?.kyc_doc_path ?? "").includes("/card-id-");
+  if (!ownBack && !ownFront) await updateProfile(userId, { kyc_doc_back_path: null });
   return getFredaIdentity(userId);
 }
 
@@ -1021,7 +1024,7 @@ export async function refillProfileFromDidit(userId: string): Promise<{ session:
   const dec = await getDecision(sub.didit_session_id);
   const idv = Array.isArray(dec?.id_verifications) ? dec.id_verifications[0] : null;
   if (!idv) return { session: true, filled: [], front: false, back: false, documentType: null };
-  const { data: prof } = await db.from("profiles").select("first_name, last_name, date_of_birth, id_number, country, kyc_doc_path").eq("id", userId).single();
+  const { data: prof } = await db.from("profiles").select("first_name, last_name, date_of_birth, id_number, country, kyc_doc_path, kyc_doc_back_path").eq("id", userId).single();
   const patch: Record<string, unknown> = {};
   const filled: string[] = [];
   const set = (k: string, v: unknown, label: string) => { patch[k] = v; filled.push(label); };
@@ -1033,7 +1036,7 @@ export async function refillProfileFromDidit(userId: string): Promise<{ session:
   const iso2 = String(idv.issuing_state ?? idv.nationality ?? "").toUpperCase();
   const country = /^[A-Z]{2}$/.test(iso2) ? iso2 : ({ HTI: "HT", USA: "US", DOM: "DO", FRA: "FR", CAN: "CA" } as Record<string, string>)[iso2];
   if (!prof?.country && country) set("country", country, "country");
-  const own = String(prof?.kyc_doc_path ?? "").includes("/card-id-");
+  const own = String(prof?.kyc_doc_path ?? "").includes("/card-id-") || String(prof?.kyc_doc_back_path ?? "").includes("/card-id-");
   let front = false, back = false;
   if (!own) {
     const docs = await storeKycDocument(userId, idv);
