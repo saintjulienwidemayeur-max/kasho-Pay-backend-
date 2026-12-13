@@ -70,7 +70,7 @@ async function call<T = any>(method: string, path: string, body?: unknown): Prom
   // `Retry-After` (capped at 5 s) is safe for every method.
   for (let attempt = 0; attempt < 2; attempt++) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 25_000);
+    const timer = setTimeout(() => ctrl.abort(), /^\/v1\/cards\/holder/.test(path) ? 90_000 : 25_000); // holders carry ID photos and are checked by Freda before it answers
     try {
       const res = await fetch(`${baseUrl()}${path}`, {
         method,
