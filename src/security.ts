@@ -129,7 +129,7 @@ export function makeAdminSiteGuard(adminOrigins: string[], production: boolean) 
  * no localhost / internal names. The URLs come from a third party API (Didit), so this is defense in depth.
  */
 export function isSafeRemoteUrl(raw: unknown): raw is string {
-  if (typeof raw !== "string" || raw.length > 2048) return false;
+  if (typeof raw !== "string" || raw.length > 8192) return false;
   let u: URL;
   try { u = new URL(raw); } catch { return false; }
   if (u.protocol !== "https:" || u.username || u.password || (u.port && u.port !== "443")) return false;

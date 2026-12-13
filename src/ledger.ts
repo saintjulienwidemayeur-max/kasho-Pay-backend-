@@ -913,7 +913,10 @@ export function mapDocType(t: unknown): FredaIdentity["type"] {
 
 /** Downloads one Didit ID image into the private bucket and returns its path, or undefined when it could not be stored. */
 async function storeIdImage(userId: string, url: unknown, side: "front" | "back"): Promise<string | undefined> {
-  if (!isSafeRemoteUrl(url)) return undefined;
+  if (!isSafeRemoteUrl(url)) {
+    console.error(`[kyc] no usable ID image URL (${side}):`, typeof url === "string" ? `refused (${url.length} chars)` : "Didit gave none");
+    return undefined;
+  }
   try {
     const res = await fetch(url as string, { signal: AbortSignal.timeout(20_000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -943,6 +946,7 @@ export async function storeKycDocument(userId: string, idv: any): Promise<Record
   const front = await storeIdImage(userId, idv.full_front_image ?? idv.front_image, "front"); // the whole photo, not a crop
   if (front) out["kyc_doc_path"] = front;
   const backUrl = idv.full_back_image ?? idv.back_image;
+  console.log("[kyc] Didit ID images for", userId.slice(0, 8), "| document:", idv.document_type, "| image fields:", Object.keys(idv).filter((k) => /image|front|back/i.test(k)).map((k) => `${k}=${idv[k] ? "yes" : "no"}`).join(", "));
   if (!backUrl) out["kyc_doc_back_path"] = "";
   else {
     const back = await storeIdImage(userId, backUrl, "back");
