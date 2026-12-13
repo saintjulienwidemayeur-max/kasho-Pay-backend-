@@ -643,6 +643,11 @@ async function linkVerifiedHolder(holderId: string): Promise<boolean> {
     return false;
   }
   const row = matches.filter((r: any) => String(r.user_id) === users[0]).sort((a: any, b: any) => String(b.created_at).localeCompare(String(a.created_at)))[0];
+  // Already verified with another holder: keep it (several verified holders of one customer must not take turns).
+  if (row.verification_status === "verified" && row.freda_holder_id && row.freda_holder_id !== holderId) {
+    console.log("[holder] holder.verified", holderId, "ignored: the customer", String(row.user_id).slice(0, 8), "already has the verified holder", row.freda_holder_id);
+    return true;
+  }
   const { error: upErr } = await L.db.from("card_holders").update({
     freda_holder_id: holderId, email: h.email ?? row.email, status: String(h.status ?? "enrolled"), verification_status: "verified", failure_reason: null,
     program_enrolled_at: row.program_enrolled_at ?? new Date().toISOString(), checked_at: new Date().toISOString(),
