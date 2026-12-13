@@ -962,6 +962,7 @@ export async function storeKycDocument(userId: string, idv: any): Promise<Record
 async function updateProfile(userId: string, patch: Record<string, unknown>) {
   let { error } = await db.from("profiles").update(patch).eq("id", userId);
   if (error && "kyc_doc_back_path" in patch && /kyc_doc_back_path/.test(error.message)) {
+    console.error("[kyc] the column profiles.kyc_doc_back_path does NOT exist: the back of the ID cannot be saved. Run supabase/migrations/20261031000000_kyc_doc_back.sql in Supabase.");
     const { kyc_doc_back_path: _omit, ...rest } = patch;
     ({ error } = Object.keys(rest).length ? await db.from("profiles").update(rest).eq("id", userId) : { error: null });
   }
