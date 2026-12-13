@@ -670,7 +670,7 @@ export const adminHandlers: Record<string, Handler> = {
     run: async (d, c) => {
       await requireAdmin(c, "super");
       const info = await H.enrollHolder(d.userId, "customer", { fresh: d.how === "new" });
-      await audit(c, "holder_sent", { how: d.how, state: info.state }, d.userId);
+      await audit(c, "holder_sent", { how: d.how, state: info.state, sentToFredaAt: info.holderId ? new Date().toISOString() : null }, d.userId);
       return { state: info.state, reason: info.reason, holderId: info.holderId };
     },
   },

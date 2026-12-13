@@ -24,6 +24,7 @@ import { decryptField, encryptField } from "./crypto.js";
 import { supabaseAdmin } from "./supabase.js";
 import { pickVerification } from "./verification.js";
 
+/** `sent: false` = nothing reached Freda yet (not a refusal). */
 export type HolderState = "needs_kyc" | "needs_profile" | "none" | "pending" | "ready" | "failed";
 export type HolderInfo = {
   state: HolderState;
@@ -34,6 +35,8 @@ export type HolderInfo = {
   holderId: string | null;
   /** True when the customer may ask for a new verification now. */
   canRetry: boolean;
+  /** false = nothing reached Freda yet (shown as "not sent", never as refused). */
+  sent?: boolean;
 };
 
 /** What enrollHolder reads outside the database (replaced in the tests). */
@@ -254,8 +257,8 @@ export async function enrollHolder(userId: string, why: "kyc" | "backfill" | "cu
       await L.notify(userId, "Add the back of your ID", "The card issuer needs a photo of the back of your ID document. Open Cards and add it to create your card.");
       console.log("[holder] asked", userId.slice(0, 8), "for the back of the ID");
     }
-    if (!askBack) await announce(userId, row?.verification_status, "failed"); // the back of the ID has its own, clearer message
-    return { state: "failed", reason, missing: [], holderId, canRetry: true };
+    if (!askBack && holderId) await announce(userId, row?.verification_status, "failed"); // not "refused" when nothing reached Freda; the back of the ID has its own message
+    return { state: "failed", reason, missing: [], holderId, canRetry: true, sent: !!holderId };
   };
   if (!(ageYears(p.date_of_birth) >= 18)) return fail(HOLDER_ERRORS["HOLDER_UNDERAGE"]!);
   const country = String(p.country ?? "").toUpperCase();
@@ -475,7 +478,7 @@ export async function holderInfo(userId: string, opts: { refresh?: boolean; forc
   const missing = missingProfileFields(p);
   if (missing.length) return { state: "needs_profile", reason: `Please complete your profile: ${missing.join(", ")}.`, missing, holderId: null, canRetry: true };
   if (!row?.program_enrolled_at || !row.freda_holder_id) {
-    if (row?.verification_status === "failed") return { state: "failed", reason: row.failure_reason ?? HOLDER_FAILED_MESSAGE, missing: [], holderId: null, canRetry: sinceAttempt > CUSTOMER_RETRY_MS };
+    if (row?.verification_status === "failed") return { state: "failed", reason: row.failure_reason ?? HOLDER_FAILED_MESSAGE, missing: [], holderId: null, canRetry: sinceAttempt > CUSTOMER_RETRY_MS, sent: false };
     return { state: "none", reason: null, missing: [], holderId: null, canRetry: sinceAttempt > CUSTOMER_RETRY_MS };
   }
   const stale = !row.checked_at || Date.now() - Date.parse(row.checked_at) > RECHECK_MS;
@@ -721,7 +724,7 @@ export async function holderOverview(): Promise<{ mode: string; total: number; c
     const sent = !!h?.program_enrolled_at && !!h?.freda_holder_id;
     const vs = String(h?.verification_status ?? "");
     // registered = at Freda but the ID photo was not submitted ("à vérifier"); submitted = the ID was submitted, waiting for the decision
-    const status = !h ? "none" : vs === "verified" ? "verified" : vs === "failed" ? "failed" : vs === "needs_profile" ? "needs_profile" : !sent ? "none" : vs === "docs_sent" ? "submitted" : "registered";
+    const status = !h ? "none" : vs === "verified" ? "verified" : vs === "failed" ? (h?.freda_holder_id ? "failed" : "none") : vs === "needs_profile" ? "needs_profile" : !sent ? "none" : vs === "docs_sent" ? "submitted" : "registered";
     return {
       userId: String(p.id), name: String(p.display_name || `${p.first_name ?? ""} ${p.last_name ?? ""}`.trim() || `@${p.username}`),
       holderId: h?.freda_holder_id ?? null, email: h?.email ?? null, status, reason: h?.failure_reason ?? null,
@@ -787,6 +790,8 @@ export type HolderChecklist = {
   doc: { type: string; hasFront: boolean; hasBack: boolean; backRequired: boolean; source: "customer" | "didit" | null };
   contact: { phoneCode: string; phone: string; street: string; city: string; state: string; postalCode: string };
   status: string; reason: string | null; holderId: string | null; lastAttemptAt: string | null; hasDiditSession: boolean;
+  /** When the holder went to Freda (null = never). */
+  sentAt: string | null;
 };
 
 export async function holderChecklist(userId: string): Promise<HolderChecklist> {
@@ -815,6 +820,7 @@ export async function holderChecklist(userId: string): Promise<HolderChecklist> 
     doc: { type, hasFront, hasBack, backRequired, source: !hasFront ? null : String(p.kyc_doc_path).includes("/card-id-") ? "customer" : "didit" },
     contact: { phoneCode: String(p.phone_code ?? "+509"), phone: String(p.phone_number ?? ""), street: String(p.address_street ?? ""), city: String(p.address_city ?? ""), state: String(p.address_state ?? ""), postalCode: String(p.address_postal_code ?? "") },
     status, reason: row?.failure_reason ?? null, holderId: row?.freda_holder_id ?? null, lastAttemptAt: row?.last_attempt_at ?? null, hasDiditSession: !!sub?.length,
+    sentAt: row?.freda_holder_id ? (row.program_enrolled_at ?? null) : null,
   };
 }
 
