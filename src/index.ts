@@ -367,7 +367,8 @@ async function reconcile() {
         .gt("created_at", new Date(Date.now() - L.REPLAY_WINDOW_MS).toISOString())
         .lt("created_at", new Date(Date.now() - 15_000).toISOString())
         .order("created_at").limit(10);
-      for (const tx of funds ?? []) {
+      // Replayed about every 10 minutes (a round is 30 s), not every round: Freda may be refusing for a while.
+      for (const tx of tick % 20 === 7 ? (funds ?? []) : []) {
         try { await L.settleTransaction(tx); } catch (e) { console.error("[reconcile] card_fund", tx.reference, (e as Error).message); }
       }
       if (tick % 120 === 1) {
