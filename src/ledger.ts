@@ -1116,9 +1116,19 @@ export async function getFredaIdentity(userId: string): Promise<FredaIdentity | 
     }
   };
   const image = async (path: string) => (await asData(path)) ?? (await sign(path));
-  const imageUrl = await image(prof.kyc_doc_path);
+  let imageUrl = await image(prof.kyc_doc_path);
   if (!imageUrl) return null;
-  const imageBackUrl = prof.kyc_doc_back_path ? await image(prof.kyc_doc_back_path) : undefined;
+  let imageBackUrl = prof.kyc_doc_back_path ? await image(prof.kyc_doc_back_path) : undefined;
+  // Freda refuses a request body over 1 MB (413 PAYLOAD_TOO_LARGE): when both photos together are too big, the bigger one goes as a signed link.
+  const size = (u?: string) => (u?.startsWith("data:") ? u.length : 0);
+  if (imageBackUrl && size(imageUrl) + size(imageBackUrl) > 700 * 1024) {
+    if (size(imageBackUrl) > size(imageUrl)) imageBackUrl = (await sign(prof.kyc_doc_back_path!)) ?? imageBackUrl;
+    else imageUrl = (await sign(prof.kyc_doc_path)) ?? imageUrl;
+    if (size(imageUrl) + size(imageBackUrl) > 700 * 1024) {
+      imageUrl = (await sign(prof.kyc_doc_path)) ?? imageUrl;
+      imageBackUrl = (await sign(prof.kyc_doc_back_path!)) ?? imageBackUrl;
+    }
+  }
   const country = /^[A-Za-z]{2}$/.test(prof.country ?? "") ? String(prof.country).toUpperCase() : undefined;
   return { type: mapDocType(prof.kyc_doc_type), number: String(number), imageUrl, ...(imageBackUrl ? { imageBackUrl } : {}), country };
 }

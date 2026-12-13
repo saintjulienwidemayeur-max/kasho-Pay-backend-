@@ -276,8 +276,10 @@ export async function enrollHolder(userId: string, why: "kyc" | "backfill" | "cu
   const email = realEmail(await deps.email(userId)).trim().toLowerCase();
   if (!email) return fail(HOLDER_FAILED_MESSAGE);
   const idNumber = decryptField(p.id_number);
-  const phone = String(p.phone_number ?? "").replace(/\D/g, "");
   const phoneCode = String(p.phone_code ?? "+509").trim() || "+509";
+  let phone = String(p.phone_number ?? "").replace(/\D/g, "").replace(/^0+/, "");
+  const codeDigits = phoneCode.replace(/\D/g, "");
+  if (codeDigits && phone.startsWith(codeDigits) && phone.length - codeDigits.length >= 7) phone = phone.slice(codeDigits.length); // the country code typed twice
   const body: Record<string, unknown> = {
     firstName: p.first_name, lastName: p.last_name, email, country, dob: String(p.date_of_birth).slice(0, 10),
     identificationNumber: idNumber, phoneShortCode: phoneCode.startsWith("+") ? phoneCode : `+${phoneCode}`, phoneNumber: phone,
@@ -376,6 +378,10 @@ export async function enrollHolder(userId: string, why: "kyc" | "backfill" | "cu
       return { state: "pending", reason: HOLDER_PENDING_MESSAGE, missing: [], holderId: row.freda_holder_id, canRetry: false };
     }
     console.error("[holder] POST /v1/cards/holders refused (", why, "):", userId.slice(0, 8), fe?.status, fe?.code, String(fe?.message ?? (e as Error).message).slice(0, 200));
+    // Freda's own words when it refuses a detail ("Téléphone : numéro invalide ..."): the customer can fix it in the form.
+    const detail = fe?.code === "HOLDER_REFUSED" ? String(fe.message).replace(/^.*?(refus[ée] la demande|refused the request)\s*:\s*/i, "").trim().slice(0, 200) : "";
+    if (/phone|t[ée]l[ée]phone/i.test(detail)) return fail("Your phone number was not accepted. Enter it with its country code (for example +509 3700 1234), then send it again.");
+    if (detail) return fail(`The card issuer did not accept your details: ${detail}`);
     return fail((fe && HOLDER_ERRORS[fe.code]) || HOLDER_FAILED_MESSAGE);
   }
 
