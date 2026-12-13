@@ -318,6 +318,8 @@ export async function enrollHolder(userId: string, why: "kyc" | "backfill" | "cu
    * A new holder with a slightly different e-mail (digits after the name). Freda answering with a holder that is this customer's is the
    * answer to a repeated attempt; an address that belongs to someone else (HOLDER_EMAIL_EXISTS, or another person's holder) moves on to the next.
    */
+  // Freda says "an e-mail already used" either as HOLDER_EMAIL_EXISTS or as HOLDER_REFUSED worded "Un titulaire existe déjà avec cet e-mail".
+  const emailTaken = (e: unknown) => e instanceof FredaError && (e.code === "HOLDER_EMAIL_EXISTS" || (e.code === "HOLDER_REFUSED" && /existe d[ée]j[àa] avec cet e-?mail|already exists? with this e-?mail/i.test(e.message)));
   const createTagged = async () => {
     tagged = true;
     let last: unknown = null;
@@ -328,7 +330,7 @@ export async function enrollHolder(userId: string, why: "kyc" | "backfill" | "cu
         if (r?.already_existed === true && !isSameHolder(r, p)) { last = r; continue; }
         return r;
       } catch (e) {
-        if (e instanceof FredaError && e.code === "HOLDER_EMAIL_EXISTS") { last = e; continue; }
+        if (emailTaken(e)) { last = e; continue; }
         throw e;
       }
     }
@@ -342,7 +344,7 @@ export async function enrollHolder(userId: string, why: "kyc" | "backfill" | "cu
       try {
         res = await freda.createHolder(body);
       } catch (e) {
-        if (!(e instanceof FredaError && e.code === "HOLDER_EMAIL_EXISTS")) throw e;
+        if (!emailTaken(e)) throw e;
         res = tagging ? await createTagged() : await restartIt(email);
       }
       // Answered with a holder that already existed (same e-mail), verifying nothing: a holder for the new program is made apart.

@@ -27,6 +27,7 @@ const PLATFORM_CODES = new Set([
 
 /** Safe, fixed user messages for the other known codes. Raw Freda text is never shown to users. */
 const FREDA_USER_MESSAGES: Record<string, string> = {
+  CARD_SERVICE_PAUSED: "Card creation is paused for a short while by our banking partner. Please try again later.",
   INVALID_RECIPIENT: "Enter a valid MonCash or NatCash number (e.g. 509 3700 1234).",
   INVALID_AMOUNT: "Enter a valid amount.",
   HOLDER_PROFILE_REQUIRED: "We could not verify your card profile. Please check your profile details (name, phone, address) and try again.",
