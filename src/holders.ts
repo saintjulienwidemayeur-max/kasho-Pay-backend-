@@ -525,8 +525,19 @@ export async function refreshPendingHolders(limit = 10) {
   // The ones shown as refused too, every 10 minutes: Freda's program field may say they were accepted after all (a refusal, then a new photo).
   const { data: refused } = await L.db.from("card_holders").select("*").eq("mode", fredaMode()).eq("verification_status", "failed")
     .not("freda_holder_id", "is", null).lt("checked_at", new Date(Date.now() - 10 * 60_000).toISOString()).order("checked_at", { ascending: true }).limit(5);
+  let resent = 0;
   for (const row of [...(data ?? []), ...(refused ?? [])]) {
-    try { await recheck(row, row.user_id); } catch (e) { console.error("[holder] pending holder", row.freda_holder_id, (e as Error).message); }
+    try {
+      const now = await recheck(row, row.user_id);
+      // Refused only because the ID photos never reached Freda ("documents.front is required", "ID to send again"): the customer has nothing
+      // to fix, send them again (restart), at most once a day per holder and 2 per round (Freda allows 5 verifications per 24 h).
+      const stale = !now?.last_attempt_at || Date.now() - Date.parse(now.last_attempt_at) > 24 * 3600_000;
+      if (now?.verification_status === "failed" && resent < 2 && stale && /documents\.front is required|identit[ée] [àa] renvoyer|to be (re)?sent again|re-?submit/i.test(String(now.failure_reason ?? ""))) {
+        resent += 1;
+        console.log("[holder] refused for missing ID photos, sending them again:", String(row.user_id).slice(0, 8));
+        await enrollHolder(String(row.user_id), "backfill", { fresh: false });
+      }
+    } catch (e) { console.error("[holder] pending holder", row.freda_holder_id, (e as Error).message); }
   }
 }
 
