@@ -332,11 +332,16 @@ async function reconcile() {
   reconciling = true;
   tick += 1;
   try {
-    const { data: rows } = await L.db.from("transactions").select("*")
+    // Newest first: abandoned old deposits must never use up the batch and keep a fresh payment from being checked (it then waited for the webhook only).
+    // Fresh ones (< 15 min) are asked about every round; older deposits about every 10 minutes.
+    const pendingSince = (ms: number) => L.db.from("transactions").select("*")
       .eq("status", "pending").in("kind", ["deposit", "withdrawal", "card_withdraw"])
       .gt("created_at", new Date(Date.now() - 3 * DAY).toISOString())
-      .lt("created_at", new Date(Date.now() - 15_000).toISOString())
-      .order("created_at").limit(25);
+      .lt("created_at", new Date(Date.now() - ms).toISOString())
+      .order("created_at", { ascending: false });
+    const { data: fresh } = await pendingSince(15_000).gt("created_at", new Date(Date.now() - 15 * 60_000).toISOString()).limit(50);
+    const { data: older } = await pendingSince(15 * 60_000).limit(100); // older deposits are skipped below except every ~10 minutes
+    const rows = [...(fresh ?? []), ...(older ?? [])];
     for (const tx of rows ?? []) {
       // Docs: 100 requests/min per key, and stop polling a payment after ~10 min.
       // Older deposits are re-checked only every ~10 minutes.
