@@ -372,8 +372,8 @@ async function reconcile() {
         .gt("created_at", new Date(Date.now() - L.REPLAY_WINDOW_MS).toISOString())
         .lt("created_at", new Date(Date.now() - 15_000).toISOString())
         .order("created_at").limit(10);
-      // Replayed about every 10 minutes (a round is 30 s), not every round: Freda may be refusing for a while.
-      for (const tx of tick % 20 === 7 ? (funds ?? []) : []) {
+      // A round is 30 s. Replayed every ~5 minutes in their first hour (so a card top-up settles soon), then every ~10 minutes: Freda may be refusing for a while.
+      for (const tx of (funds ?? []).filter((f: any) => (Date.now() - new Date(f.created_at).getTime() < 3600_000 ? tick % 10 === 7 : tick % 20 === 7))) {
         try { await L.settleTransaction(tx); } catch (e) { console.error("[reconcile] card_fund", tx.reference, (e as Error).message); }
       }
       if (tick % 120 === 1) {
